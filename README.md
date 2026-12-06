@@ -79,21 +79,19 @@
 
 ```mermaid
 flowchart TD
-    host["Antigravity (Gemini) · Chief Orchestrator"] <-->|Stdio JSON-RPC 2.0| mcp["codex-executor MCP Server · src/server.mjs"]
-    host -->|MCP App UI 资源| ui["原生侧边栏控制台 · Codex 终端监控"]
-    ui -->|App 专用工具轮询与控制| mcp
+    host["Antigravity (Gemini) · Chief Orchestrator"] <-->|Stdio JSON-RPC 2.0| mcp["codex-executor MCP Server"]
+    host -->|MCP App UI| ui["原生侧边栏控制台 · Codex 终端监控"]
+    ui -->|App 工具轮询与控制| mcp
     mcp -->|任务调度与模型路由| mgr["Job Manager & Router"]
-    mgr <-->|原子快照与会话持久化| ledger["持久化运行账本 · _runs/"]
+    mgr <-->|原子快照持久化| ledger["运行账本 · _runs/"]
 
     subgraph workers["本地 Codex CLI 并发执行层"]
-        w1["gpt-6.2-sol · 架构 / 安全 / 对抗审查"]
-        w2["gpt-6.2-astra · 功能实现 / 单测 / 返工"]
-        w3["gpt-6.2-mini · 轻量扫盘 / 文档探查"]
+        w1["gpt-6.2-sol · 审校与对抗压测"]
+        w2["gpt-6.2-astra · 编码、单测与返工"]
     end
 
     mgr -->|并发派发| w1
     mgr -->|并发派发| w2
-    mgr -->|并发派发| w3
 ```
 
 核心设计文档详见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
