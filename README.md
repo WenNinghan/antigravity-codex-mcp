@@ -78,15 +78,22 @@
 ## 🏗 系统架构
 
 ```mermaid
-flowchart LR
-    host["Antigravity (Gemini)<br/>Chief Orchestrator"] <-->|"Stdio JSON-RPC 2.0"| mcp["codex-executor MCP Server<br/>src/server.mjs"]
-    host -->|"加载 UI 资源 (text/html;profile=mcp-app)"| ui["原生侧边栏控制台<br/>ui://codex-executor/console.html"]
-    ui -->|"App 专用工具轮询与控制"| mcp
-    mcp -->|"任务树 & 模型路由"| mgr["Job Manager & Router<br/>src/job-manager.mjs · models-catalog.mjs"]
-    mgr -->|"并发 spawn (-m / -c reasoning / --add-dir)"| w1["Codex Worker · gpt-6.2-sol<br/>架构 / 安全 / 对抗审查"]
-    mgr -->|"并发 spawn"| w2["Codex Worker · gpt-6.2-astra<br/>功能实现 / 单测 / 返工"]
-    mgr -->|"并发 spawn"| w3["Codex Worker · gpt-6.2-mini<br/>轻量扫盘 / 文档探查"]
-    mgr <-->|"原子快照与会话 ID 持久化"| ledger["锚点运行账本<br/><ANCHOR_DIR>/_runs/"]
+flowchart TD
+    host["Antigravity (Gemini) · Chief Orchestrator"] <-->|Stdio JSON-RPC 2.0| mcp["codex-executor MCP Server · src/server.mjs"]
+    host -->|MCP App UI 资源| ui["原生侧边栏控制台 · Codex 终端监控"]
+    ui -->|App 专用工具轮询与控制| mcp
+    mcp -->|任务调度与模型路由| mgr["Job Manager & Router"]
+    mgr <-->|原子快照与会话持久化| ledger["持久化运行账本 · _runs/"]
+
+    subgraph workers["本地 Codex CLI 并发执行层"]
+        w1["gpt-6.2-sol · 架构 / 安全 / 对抗审查"]
+        w2["gpt-6.2-astra · 功能实现 / 单测 / 返工"]
+        w3["gpt-6.2-mini · 轻量扫盘 / 文档探查"]
+    end
+
+    mgr -->|并发派发| w1
+    mgr -->|并发派发| w2
+    mgr -->|并发派发| w3
 ```
 
 核心设计文档详见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
