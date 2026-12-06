@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codex-executor": {
+      "command": "<PATH_TO_NODE>",
+      "args": ["<REPO_DIR>/src/server.mjs"],
+      "env": {
+        "CODEX_ANCHOR_DIR": "<ANCHOR_DIR>",
+        "CODEX_TEMP_DIR": "<TEMP_DIR>"
+      }
+    }
+  }
+}

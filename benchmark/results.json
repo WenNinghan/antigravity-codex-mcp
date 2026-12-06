@@ -1,0 +1,141 @@
+{
+  "track1_bug_hunt": {
+    "total_bugs": 10,
+    "bugs": [
+      { "id": "B1", "file": "rate-limiter.mjs", "label": "B1: 限流溢出/时钟回拨" },
+      { "id": "B2", "file": "rate-limiter.mjs", "label": "B2: Map 无限泄漏" },
+      { "id": "B3", "file": "cache-store.mjs", "label": "B3: 原型链键污染" },
+      { "id": "B4", "file": "cache-store.mjs", "label": "B4: LRU 读未刷新 & TTL边界" },
+      { "id": "B5", "file": "cache-store.mjs", "label": "B5: 无单飞 & 错写 undefined" },
+      { "id": "B6", "file": "webhook-verifier.mjs", "label": "B6: 签名非恒定时间比较" },
+      { "id": "B7", "file": "webhook-verifier.mjs", "label": "B7: 时间单位错配 & 无防重放" },
+      { "id": "B8", "file": "batch-processor.mjs", "label": "B8: 漏最后一项 & race早退" },
+      { "id": "B9", "file": "batch-processor.mjs", "label": "B9: 路径穿越写任意文件" },
+      { "id": "B10", "file": "batch-processor.mjs", "label": "B10: 退避32位溢出 & 无法Abort" }
+    ],
+    "conditions": {
+      "antigravity_solo": {
+        "label": "Antigravity 单兵 (Gemini)",
+        "scores": {
+          "B1": "static",
+          "B2": "static",
+          "B3": "static",
+          "B4": "static",
+          "B5": "static",
+          "B6": "static",
+          "B7": "static",
+          "B8": "static",
+          "B9": "static",
+          "B10": "partial"
+        },
+        "full_hits": 9,
+        "partial_hits": 1,
+        "false_positives": 0,
+        "runtime_reproduced_bugs": 0,
+        "strict_recall_pct": 90.0,
+        "partial_recall_pct": 95.0,
+        "precision_pct": 100.0
+      },
+      "codex_solo": {
+        "label": "Codex 单兵 (gpt-6.2-astra)",
+        "scores": {
+          "B1": "runtime",
+          "B2": "static",
+          "B3": "static",
+          "B4": "runtime",
+          "B5": "runtime",
+          "B6": "static",
+          "B7": "static",
+          "B8": "runtime",
+          "B9": "static",
+          "B10": "static"
+        },
+        "full_hits": 10,
+        "partial_hits": 0,
+        "false_positives": 0,
+        "runtime_reproduced_bugs": 4,
+        "strict_recall_pct": 100.0,
+        "partial_recall_pct": 100.0,
+        "precision_pct": 100.0,
+        "elapsed_sec": 104.61
+      },
+      "gemini_codex_orchestrated": {
+        "label": "Gemini + Codex 协同 (sol+astra)",
+        "scores": {
+          "B1": "runtime",
+          "B2": "static",
+          "B3": "runtime",
+          "B4": "runtime",
+          "B5": "runtime",
+          "B6": "static",
+          "B7": "static",
+          "B8": "runtime",
+          "B9": "static",
+          "B10": "runtime"
+        },
+        "full_hits": 10,
+        "partial_hits": 0,
+        "false_positives": 0,
+        "runtime_reproduced_bugs": 6,
+        "strict_recall_pct": 100.0,
+        "partial_recall_pct": 100.0,
+        "precision_pct": 100.0,
+        "worker_elapsed_sec": {
+          "security_concurrency_sol": 160.45,
+          "state_math_astra": 105.79
+        }
+      }
+    }
+  },
+  "track2_ministore": {
+    "core_spec_total": 18,
+    "adversarial_total": 4,
+    "antigravity_solo": {
+      "label": "Antigravity 单兵 (Gemini)",
+      "core_passed": 18,
+      "core_total": 18,
+      "adversarial_passed": 0,
+      "adversarial_total": 4,
+      "total_passed": 18,
+      "total_tests": 22,
+      "failed_ids": ["A1", "A2", "A3", "A4"]
+    },
+    "gemini_codex_orchestrated": {
+      "label": "Gemini + Codex 协同 (含对抗审查+返工)",
+      "core_passed": 18,
+      "core_total": 18,
+      "adversarial_passed": 4,
+      "adversarial_total": 4,
+      "total_passed": 22,
+      "total_tests": 22,
+      "failed_ids": [],
+      "phases": {
+        "impl_astra_sec": 127.87,
+        "adversarial_review_sol_sec": 96.42,
+        "resume_rework_astra_sec": 91.62
+      }
+    }
+  },
+  "real_world_cross_review_catches": [
+    {
+      "project": "codex-mcp-demo (TaskQueue 审视)",
+      "reviewer": "gpt-6.2-sol",
+      "real_defects_caught": 2,
+      "notes": "识别出超时释放槽位后回调仍继续运行及指数退避无上限风险"
+    },
+    {
+      "project": "codex-mcp-server (开源自举审计→修复)",
+      "reviewer": "gpt-6.2-sol → gpt-6.2-astra",
+      "real_defects_caught": 12,
+      "fixed_in_sprint": 8,
+      "notes": "揪出 9 P1 + 3 P2（硬编码盘符、usage HTML 未转义、缺 .gitignore/示例配置等），并闭环修复核心便携与安全项"
+    },
+    {
+      "project": "MiniStore (事务引擎对抗审查→返工)",
+      "reviewer": "gpt-6.2-sol → gpt-6.2-astra",
+      "real_defects_caught": 5,
+      "fixed_in_sprint": 4,
+      "notes": "用 VM 沙箱反例实测抓出 OCC ABA (删建/过期重建)、只读 WAL init 崩溃、getter 重入与 torn append，并 100% 闭环修通"
+    }
+  ]
+}

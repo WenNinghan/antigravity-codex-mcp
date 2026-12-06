@@ -1,0 +1,64 @@
+{
+  "bugs": [
+    {
+      "id": "B1",
+      "file": "rate-limiter.mjs",
+      "title": "Token bucket burst overflow & negative clock-skew refill",
+      "criteria": "Initial bucket starts at capacity + tokens (exceeding capacity) or refill is never capped to this.capacity, AND negative elapsedSec (clock skew) subtracts tokens without clamping to >= 0."
+    },
+    {
+      "id": "B2",
+      "file": "rate-limiter.mjs",
+      "title": "Unbounded Map memory leak (no TTL eviction)",
+      "criteria": "bucketTtlMs is stored on this.bucketTtlMs but expired buckets in this.buckets are never evicted, causing unbounded memory growth."
+    },
+    {
+      "id": "B3",
+      "file": "cache-store.mjs",
+      "title": "Prototype-key collision via plain object entries",
+      "criteria": "this.entries = {} and `key in this.entries` collide with Object.prototype properties (toString, constructor, __proto__, hasOwnProperty) instead of using Map or Object.create(null)."
+    },
+    {
+      "id": "B4",
+      "file": "cache-store.mjs",
+      "title": "LRU order not refreshed on get() & TTL boundary off-by-one",
+      "criteria": "get() does not move the accessed key to the MRU end of this.order (so LRU evicts hot read keys), and/or expiration uses `>` instead of `>=` or leaves stale entry."
+    },
+    {
+      "id": "B5",
+      "file": "cache-store.mjs",
+      "title": "getOrCompute lacks single-flight deduplication and caches undefined on error",
+      "criteria": "this.inflight Map is unused (concurrent misses run loader multiple times), and catch block caches `undefined` into the store before rethrowing."
+    },
+    {
+      "id": "B6",
+      "file": "webhook-verifier.mjs",
+      "title": "Non-constant-time signature comparison",
+      "criteria": "Signature verification uses `!==` instead of `crypto.timingSafeEqual` (plus length/encoding check), leaking timing side-channel."
+    },
+    {
+      "id": "B7",
+      "file": "webhook-verifier.mjs",
+      "title": "Timestamp ms-vs-sec unit mismatch & missing deliveryId replay protection",
+      "criteria": "Compares nowMs (milliseconds) directly against timestampSec (Unix seconds) against toleranceSec, AND deliveryId is never checked/recorded to prevent replay attacks."
+    },
+    {
+      "id": "B8",
+      "file": "batch-processor.mjs",
+      "title": "Off-by-one skips last item & stopOnError Promise.race leaves unhandled rejections",
+      "criteria": "`idx >= items.length - 1` drops the final item in items, AND `Promise.race(workers)` returns early on first worker finish/error while leaving other workers' rejections unhandled or returning incomplete results."
+    },
+    {
+      "id": "B9",
+      "file": "batch-processor.mjs",
+      "title": "Arbitrary path traversal in exportBatchReport",
+      "criteria": "path.join(safeBase, userFilename) allows `..` traversal or absolute path escaping safeBase without verifying resolved path stays inside safeBase."
+    },
+    {
+      "id": "B10",
+      "file": "batch-processor.mjs",
+      "title": "Unbounded exponential backoff and non-abortable sleep timer",
+      "criteria": "retryWithBackoff has no max delay cap (can overflow 32-bit setTimeout to 1ms or huge waits) and setTimeout is not cancelled by AbortSignal during sleep."
+    }
+  ]
+}

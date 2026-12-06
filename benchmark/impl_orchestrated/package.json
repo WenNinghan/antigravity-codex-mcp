@@ -1,0 +1,9 @@
+{
+  "name": "ministore-orchestrated",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": "./src/mini-store.mjs",
+  "scripts": {
+    "test": "node --test"
+  }
+}
