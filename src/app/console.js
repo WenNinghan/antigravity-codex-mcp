@@ -1,29 +1,23 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+import { App, applyDocumentTheme } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
 const state = {
   overview: null,
+  knownJobIds: new Set(),
   selectedJobId: null,
   selectedDetail: null,
-  collapsedGroups: new Set(),
-  routingDirty: false,
+  viewMode: 'cli', // 'cli' | 'raw'
+  openPopover: null, // null | 'sessions' | 'models'
   search: '',
-  statusFilter: 'all',
-  activeTab: 'transcript',
-  autoScroll: true,
+  routingDirty: false,
+  promptExpanded: false,
+  expandedOutputs: new Set(),
+  expandedThinks: new Set(),
   refreshInFlight: false,
+  pendingScrollToBottom: false,
 };
-
-const CODEX_SWIRL_SVG =
-  '<svg class="codex-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a5 5 0 0 1 4.33 2.5l2.6 4.5a5 5 0 0 1 0 5l-2.6 4.5A5 5 0 0 1 12 21a5 5 0 0 1-4.33-2.5l-2.6-4.5a5 5 0 0 1 0-5l2.6-4.5A5 5 0 0 1 12 3z"/><circle cx="12" cy="12" r="2.2"/></svg>';
-const CHEVRON_SVG =
-  '<svg class="chevron" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -39,7 +33,7 @@ function showToast(msg) {
   if (!el) return;
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2200);
+  setTimeout(() => el.classList.remove('show'), 2000);
 }
 
 async function copyText(text) {
@@ -69,7 +63,7 @@ async function copyText(text) {
 function formatRelTime(ms) {
   if (!ms) return '';
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return diffSec < 5 ? '刚刚' : `${diffSec}s`;
+  if (diffSec < 60) return diffSec < 5 ? 'now' : `${diffSec}s`;
   const min = Math.floor(diffSec / 60);
   if (min < 60) return `${min}m`;
   const hr = Math.floor(min / 60);
@@ -77,21 +71,11 @@ function formatRelTime(ms) {
   return `${Math.floor(hr / 24)}d`;
 }
 
-function statusLabel(status) {
-  if (status === 'running') return '运行中';
-  if (status === 'completed') return '已完成';
-  if (status === 'failed') return '失败';
-  if (status === 'cancelled') return '已取消';
-  if (status === 'interrupted') return '已中断';
-  return status || '未知';
-}
-
-function groupDotClass(counts) {
-  if (!counts) return 'interrupted';
-  if (counts.running > 0) return 'running';
-  if (counts.failed > 0) return 'failed';
-  if (counts.completed > 0) return 'completed';
-  return 'interrupted';
+function formatTok(n) {
+  const v = Number(n ?? 0);
+  if (!Number.isFinite(v)) return '0';
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return String(v);
 }
 
 function toFileUri(rawPath) {
@@ -106,7 +90,6 @@ function toFileUri(rawPath) {
 }
 
 function renderInline(rawText) {
-  // Extract inline code spans and links into placeholders on escaped text safely.
   const tokens = [];
   const pushToken = (html) => {
     const key = `\u0000T${tokens.length}\u0000`;
@@ -135,7 +118,7 @@ function renderInline(rawText) {
         `<button type="button" class="file-link" data-file-uri="${escapeHtml(fileUri)}" title="在 Antigravity 中打开 ${escapeHtml(href)}">${safeLabel}</button>`
       );
     }
-    return pushToken(`<span class="link-plain">${safeLabel}</span>`);
+    return pushToken(`<code class="inline-code">${safeLabel}</code>`);
   });
 
   // 3. Escape remaining text
@@ -166,7 +149,6 @@ function renderMarkdown(mdText) {
   const normalized = String(mdText ?? '').replace(/\r\n/g, '\n');
   if (!normalized.trim()) return '';
 
-  // Extract fenced code blocks ```lang ... ``` first
   const codeBlocks = [];
   const withPlaceholders = normalized.replace(
     /```([A-Za-z0-9_-]*)\n([\s\S]*?)```/g,
@@ -200,7 +182,6 @@ function renderMarkdown(mdText) {
       continue;
     }
 
-    // Heading #..####
     const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
     if (hMatch) {
       const level = hMatch[1].length;
@@ -209,17 +190,15 @@ function renderMarkdown(mdText) {
       continue;
     }
 
-    // Horizontal rule
     if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
       html.push('<hr />');
       i++;
       continue;
     }
 
-    // GFM Table
     if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const headers = parseTableRow(lines[i]);
-      i += 2; // skip header + separator
+      i += 2;
       const rows = [];
       while (i < lines.length && lines[i].trim().includes('|')) {
         rows.push(parseTableRow(lines[i]));
@@ -236,7 +215,6 @@ function renderMarkdown(mdText) {
       continue;
     }
 
-    // Blockquote
     if (trimmed.startsWith('>')) {
       const quoteLines = [];
       while (i < lines.length && lines[i].trim().startsWith('>')) {
@@ -247,7 +225,6 @@ function renderMarkdown(mdText) {
       continue;
     }
 
-    // Unordered list
     if (/^[-*]\s+/.test(trimmed)) {
       const items = [];
       while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
@@ -258,7 +235,6 @@ function renderMarkdown(mdText) {
       continue;
     }
 
-    // Ordered list
     if (/^\d+\.\s+/.test(trimmed)) {
       const items = [];
       while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
@@ -269,7 +245,6 @@ function renderMarkdown(mdText) {
       continue;
     }
 
-    // Paragraph (consume consecutive plain lines)
     const paraLines = [];
     while (i < lines.length) {
       const t = lines[i].trim();
@@ -293,7 +268,7 @@ function renderMarkdown(mdText) {
     }
   }
 
-  return `<div class="md-body">${html.join('')}</div>`;
+  return html.join('');
 }
 
 function parseToolResultPayload(result) {
@@ -323,45 +298,154 @@ async function callAppTool(name, args = {}) {
   return payload;
 }
 
+function cleanCommandDisplay(rawCmd) {
+  let s = String(rawCmd ?? '').trim();
+  const pwshMatch = /^(?:"[^"]*?(?:pwsh|powershell)(?:\.exe)?"|'(?:[^']*?(?:pwsh|powershell)(?:\.exe)?)'|\S*?(?:pwsh|powershell)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-Command\s+([\s\S]+)$/i.exec(s);
+  if (pwshMatch) {
+    s = pwshMatch[1].trim();
+    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+      s = s.slice(1, -1);
+    }
+  }
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function getAllFlatJobs(ov) {
+  const flat = [];
+  for (const g of ov?.groups || []) {
+    for (const j of g.jobs || []) {
+      flat.push(j);
+    }
+  }
+  flat.sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
+  return flat;
+}
+
+function findSummaryById(ov, jobId) {
+  for (const g of ov?.groups || []) {
+    for (const j of g.jobs || []) {
+      if (j.job_id === jobId) return j;
+    }
+  }
+  return null;
+}
+
 function applyOverviewPayload(ov) {
   if (!ov || typeof ov !== 'object' || !Array.isArray(ov.groups)) return;
   state.overview = ov;
 
-  if (!state.selectedJobId && ov.groups.length > 0) {
-    const firstWithJob = ov.groups.find((g) => g.jobs && g.jobs.length > 0);
-    if (firstWithJob) {
-      state.selectedJobId = firstWithJob.jobs[0].job_id;
+  const flat = getAllFlatJobs(ov);
+  const newRunning = flat.find((j) => j.status === 'running' && !state.knownJobIds.has(j.job_id));
+  for (const j of flat) state.knownJobIds.add(j.job_id);
+
+  if (!state.selectedJobId && flat.length > 0) {
+    const runningFirst = flat.find((j) => j.status === 'running');
+    state.selectedJobId = (runningFirst || flat[0]).job_id;
+    state.pendingScrollToBottom = Boolean(runningFirst);
+  } else if (newRunning && newRunning.job_id !== state.selectedJobId) {
+    // Automatically follow a newly spawned Codex job so output streams live without clicking
+    state.selectedJobId = newRunning.job_id;
+    state.promptExpanded = false;
+    state.pendingScrollToBottom = true;
+  }
+
+  renderTopBar();
+  renderSessionList();
+  renderModelPopover();
+}
+
+function renderTopBar() {
+  const ov = state.overview;
+  const d = state.selectedDetail;
+  const summary = d || (ov ? findSummaryById(ov, state.selectedJobId) : null);
+
+  const dotEl = document.getElementById('top-dot');
+  const nameEl = document.getElementById('top-task-name');
+  const badgeEl = document.getElementById('top-running-badge');
+  const stopBtn = document.getElementById('stop-job-btn');
+  const modelBtn = document.getElementById('model-picker-btn');
+  const rawBtn = document.getElementById('raw-toggle-btn');
+
+  if (summary) {
+    if (dotEl) dotEl.className = `dot ${summary.status || 'interrupted'}`;
+    if (nameEl) nameEl.textContent = summary.task_name || summary.job_id;
+  } else {
+    if (dotEl) dotEl.className = 'dot interrupted';
+    if (nameEl) nameEl.textContent = 'Codex 终端监控';
+  }
+
+  const runningCount = ov?.totals?.running ?? 0;
+  if (badgeEl) {
+    if (runningCount > 0) {
+      badgeEl.textContent = `${runningCount} 运行中`;
+      badgeEl.classList.remove('hidden');
+    } else {
+      badgeEl.classList.add('hidden');
     }
   }
 
-  renderHeader();
-  renderRoutingBar();
-  renderTree();
+  if (stopBtn) {
+    stopBtn.classList.toggle('hidden', summary?.status !== 'running');
+  }
+
+  if (modelBtn && ov) {
+    const routing = ov.routing || {};
+    const def = ov.modelsCatalog?.codex_config_defaults || {};
+    const effModel = routing.defaultModel || def.model || 'default';
+    const effEffort = routing.defaultReasoningEffort || def.reasoning_effort || '';
+    modelBtn.textContent = effEffort ? `${effModel} · ${effEffort}` : effModel;
+  }
+
+  if (rawBtn) {
+    rawBtn.classList.toggle('active', state.viewMode === 'raw');
+  }
 }
 
-function renderHeader() {
+function renderSessionList() {
+  const listEl = document.getElementById('session-list');
   const ov = state.overview;
-  if (!ov) return;
-  const codexVer = ov.codex?.version || '未探测';
-  const anchorEl = document.getElementById('anchor-sub');
-  if (anchorEl) {
-    anchorEl.textContent = `锚点: ${ov.anchorDir || '默认锚点目录'} · ${codexVer}`;
+  if (!listEl || !ov) return;
+
+  const q = state.search.trim().toLowerCase();
+  const groups = ov.groups || [];
+  if (groups.length === 0) {
+    listEl.innerHTML = '<div style="padding:16px;text-align:center;color:var(--ink-muted);font-size:12px;">暂无历史或运行中的任务</div>';
+    return;
   }
 
-  const t = ov.totals || { total: 0, running: 0, completed: 0, failed: 0 };
-  const groupCount = (ov.groups || []).length;
-  const pillsEl = document.getElementById('stats-pills');
-  if (pillsEl) {
-    pillsEl.innerHTML = [
-      `<span class="pill">组 ${groupCount}</span>`,
-      `<span class="pill running">运行中 ${t.running}</span>`,
-      `<span class="pill completed">完成 ${t.completed}</span>`,
-      t.failed ? `<span class="pill failed">失败 ${t.failed}</span>` : '',
-    ].join('');
+  const parts = [];
+  for (const g of groups) {
+    const jobs = [...(g.jobs || [])].sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
+    const filtered = jobs.filter((j) => {
+      if (!q) return true;
+      const hay = `${g.group} ${j.task_name} ${j.model || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if (filtered.length === 0) continue;
+
+    const itemsHtml = filtered
+      .map((j) => {
+        const activeCls = j.job_id === state.selectedJobId ? 'active' : '';
+        const timeStr = j.status === 'running' ? formatRelTime(j.started_at_ms) : `${j.elapsed_sec ?? 0}s`;
+        const meta = [j.model || '', timeStr].filter(Boolean).join(' · ');
+        return `
+          <button type="button" class="pop-item ${activeCls}" data-job-id="${escapeHtml(j.job_id)}">
+            <span class="dot ${escapeHtml(j.status)}"></span>
+            <span class="pop-item-name">${escapeHtml(j.task_name || j.job_id)}</span>
+            <span class="pop-item-meta">${escapeHtml(meta)}</span>
+          </button>`;
+      })
+      .join('');
+
+    parts.push(`<div><div class="pop-group-label">${escapeHtml(g.group)}</div>${itemsHtml}</div>`);
   }
+
+  listEl.innerHTML = parts.length
+    ? parts.join('')
+    : '<div style="padding:16px;text-align:center;color:var(--ink-muted);font-size:12px;">无匹配任务</div>';
 }
 
-function renderRoutingBar() {
+function renderModelPopover() {
   const ov = state.overview;
   if (!ov || state.routingDirty) return;
 
@@ -372,14 +456,9 @@ function renderRoutingBar() {
 
   const modelSelect = document.getElementById('default-model-select');
   if (modelSelect) {
-    const opts = [
-      `<option value="">继承 (${escapeHtml(codexDef.model || '默认')})</option>`,
-    ];
+    const opts = [`<option value="">继承 (${escapeHtml(codexDef.model || '默认')})</option>`];
     for (const m of models) {
-      const label =
-        m.display_name && m.display_name !== m.slug
-          ? `${m.slug} (${m.display_name})`
-          : m.slug;
+      const label = m.display_name && m.display_name !== m.slug ? `${m.slug} (${m.display_name})` : m.slug;
       opts.push(`<option value="${escapeHtml(m.slug)}">${escapeHtml(label)}</option>`);
     }
     modelSelect.innerHTML = opts.join('');
@@ -397,110 +476,14 @@ function renderRoutingBar() {
     const presets = routing.presets || {};
     presetsEl.innerHTML = Object.entries(presets)
       .map(
-        ([name, cfg]) =>
-          `<button class="chip" data-preset-model="${escapeHtml(cfg.model)}" data-preset-effort="${escapeHtml(cfg.reasoning_effort)}" title="点击设为全局默认">
-            <span>${escapeHtml(name)}:</span>
-            <strong>${escapeHtml(cfg.model)}</strong>
-            <span>(${escapeHtml(cfg.reasoning_effort)})</span>
+        ([name, cfg]) => `
+          <button type="button" class="preset-btn" data-preset-model="${escapeHtml(cfg.model)}" data-preset-effort="${escapeHtml(cfg.reasoning_effort)}">
+            <strong>${escapeHtml(name)}</strong>
+            <span>${escapeHtml(cfg.model)} · ${escapeHtml(cfg.reasoning_effort)}</span>
           </button>`
       )
       .join('');
   }
-}
-
-function renderTree() {
-  const container = document.getElementById('tree-container');
-  const ov = state.overview;
-  if (!container || !ov) return;
-
-  const q = state.search.trim().toLowerCase();
-  const filter = state.statusFilter;
-  const groups = ov.groups || [];
-
-  if (groups.length === 0) {
-    container.innerHTML =
-      '<div class="empty-inline">暂无 Codex 任务。让 Antigravity 调用 <code>codex_run</code> 派发即可实时显示。</div>';
-    return;
-  }
-
-  const cardsHtml = [];
-  for (const g of groups) {
-    const filteredJobs = (g.jobs || []).filter((j) => {
-      if (filter !== 'all' && j.status !== filter) return false;
-      if (!q) return true;
-      const hay = `${g.group} ${j.task_name} ${j.model || ''} ${j.last_message_preview || ''} ${j.latest_event || ''}`.toLowerCase();
-      return hay.includes(q);
-    });
-    if (filteredJobs.length === 0) continue;
-
-    const isCollapsed = state.collapsedGroups.has(g.group);
-    const dotCls = groupDotClass(g.counts);
-    const rel = formatRelTime(g.latest_activity_ms);
-
-    const rowsHtml = filteredJobs
-      .map((j) => {
-        const selectedCls = j.job_id === state.selectedJobId ? 'selected' : '';
-        const preview =
-          j.last_message_preview ||
-          j.latest_event ||
-          (j.status === 'running' ? '正在执行...' : '');
-        const modelStr = j.model
-          ? `${j.model}${j.reasoning_effort ? '·' + j.reasoning_effort : ''}`
-          : '';
-        const timeStr =
-          j.status === 'running'
-            ? formatRelTime(j.started_at_ms)
-            : `${j.elapsed_sec ?? 0}s`;
-        return `
-          <div class="agent-row ${selectedCls}" data-job-id="${escapeHtml(j.job_id)}">
-            <span class="dot ${escapeHtml(j.status)}"></span>
-            ${CODEX_SWIRL_SVG}
-            <span class="agent-name" title="${escapeHtml(j.task_name)}">${escapeHtml(j.task_name)}</span>
-            <span class="agent-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span>
-            ${modelStr ? `<span class="agent-model">${escapeHtml(modelStr)}</span>` : '<span></span>'}
-            <span class="agent-time">${escapeHtml(timeStr)}</span>
-          </div>
-        `;
-      })
-      .join('');
-
-    cardsHtml.push(`
-      <div class="group-card ${isCollapsed ? 'collapsed' : ''}" data-group="${escapeHtml(g.group)}">
-        <div class="group-header">
-          <div class="group-left">
-            <span class="dot ${dotCls}"></span>
-            <span class="group-title">${escapeHtml(g.group)}</span>
-            <span class="group-count">${filteredJobs.length} 智能体</span>
-          </div>
-          <div class="group-meta">
-            ${g.counts.running ? `<span class="running-tag">${g.counts.running} 运行中</span>` : ''}
-            <span>${escapeHtml(rel)}</span>
-            ${CHEVRON_SVG}
-          </div>
-        </div>
-        <div class="children-list">
-          ${rowsHtml}
-        </div>
-      </div>
-    `);
-  }
-
-  container.innerHTML = cardsHtml.length
-    ? cardsHtml.join('')
-    : '<div class="empty-inline">没有匹配过滤条件的子智能体。</div>';
-}
-
-function cleanCommandDisplay(rawCmd) {
-  let s = String(rawCmd ?? '').trim();
-  // Strip outer PowerShell / cmd wrapper like `"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command '...'`
-  const pwshMatch = /^(?:"[^"]*?(?:pwsh|powershell)(?:\.exe)?"|'(?:[^']*?(?:pwsh|powershell)(?:\.exe)?)'|\S*?(?:pwsh|powershell)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-Command\s+([\s\S]+)$/i.exec(s);
-  if (pwshMatch) {
-    s = pwshMatch[1].trim();
-    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
-      s = s.slice(1, -1);
-    }
-  }
-  return s;
 }
 
 function getTranscriptItems(d) {
@@ -508,7 +491,6 @@ function getTranscriptItems(d) {
   if (Array.isArray(d.transcript_items) && d.transcript_items.length > 0) {
     items = d.transcript_items;
   } else {
-    // Synthesize rich Codex-CLI-style transcript for older persisted runs
     items = [];
     const events = Array.isArray(d.recent_events) ? d.recent_events : [];
     for (const ev of events) {
@@ -539,238 +521,214 @@ function getTranscriptItems(d) {
         });
       }
     }
-
     if (d.last_message) {
       items.push({ kind: 'agent_message', text: d.last_message });
     }
-    if (d.usage) {
-      items.push({ kind: 'turn_done', usage: d.usage });
-    }
   }
 
-  // Deduplicate identical error/warning messages
   const seenErrors = new Set();
   return items.filter((item) => {
     if (item.kind !== 'error') return true;
     const key = String(item.text || '').trim();
+    if (/ignoring \d+ unrecognized configuration setting/i.test(key)) return false;
     if (seenErrors.has(key)) return false;
     seenErrors.add(key);
     return true;
   });
 }
 
-function renderTranscriptItem(item) {
+function renderCliItem(item, jobId, idx) {
   if (item.kind === 'command') {
     const isRunning = item.status === 'running';
     const ok = item.exit_code === 0 || item.exit_code === null;
-    const badgeCls = isRunning ? 'cmd-run' : ok ? 'cmd-ok' : 'cmd-fail';
-    const badgeText = isRunning ? '运行中' : ok ? `✓ ${item.exit_code ?? 0}` : `✗ ${item.exit_code}`;
-    const fullCmd = String(item.command || '');
-    const displayCmd = cleanCommandDisplay(fullCmd);
-    const out = item.output
-      ? `<pre class="cmd-output">${escapeHtml(item.output)}</pre>`
-      : '<div class="cmd-empty">（无标准输出）</div>';
+    const bulletCls = isRunning ? '' : ok ? 'ok' : 'err';
+    const stateCls = isRunning ? 'run' : ok ? 'ok' : 'err';
+    const stateText = isRunning ? '⋯' : ok ? '✓' : `✗ ${item.exit_code}`;
+    const cmdText = cleanCommandDisplay(item.command || '');
+
+    let outHtml = '';
+    const rawOut = String(item.output || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+    if (rawOut.trim()) {
+      const lines = rawOut.split('\n');
+      const key = `${jobId}:${idx}`;
+      const isExpanded = state.expandedOutputs.has(key);
+      const needsClamp = lines.length > 10;
+      const shownText = needsClamp && !isExpanded ? lines.slice(0, 8).join('\n') : rawOut;
+      const toggleBtn = needsClamp
+        ? `<button type="button" class="inline-link-btn" data-expand-out="${escapeHtml(key)}">${isExpanded ? '收起输出' : `… 展开其余 ${lines.length - 8} 行`}</button>`
+        : '';
+      outHtml = `<div class="cli-step-out-wrap"><pre class="cli-step-out">${escapeHtml(shownText)}</pre>${toggleBtn}</div>`;
+    }
+
     return `
-      <details class="cmd-card">
-        <summary class="cmd-summary" title="${escapeHtml(fullCmd)}">
-          <span class="bullet-cmd">•</span>
-          <span class="cmd-verb">${isRunning ? 'Running' : 'Ran'}</span>
-          <code class="cmd-str">${escapeHtml(displayCmd)}</code>
-          <span class="cmd-badge ${badgeCls}">${escapeHtml(badgeText)}</span>
-        </summary>
-        ${out}
-      </details>`;
+      <div class="cli-step">
+        <div class="cli-step-head">
+          <span class="cli-bullet ${bulletCls}">•</span>
+          <span class="cli-verb">${isRunning ? 'Running' : 'Ran'}</span>
+          <span class="cli-cmd">${escapeHtml(cmdText)}</span>
+          <span class="cli-step-state ${stateCls}">${escapeHtml(stateText)}</span>
+        </div>
+        ${outHtml}
+      </div>`;
   }
 
   if (item.kind === 'file_change') {
     const changes = Array.isArray(item.changes) ? item.changes : [];
     if (changes.length === 0) {
-      return `<div class="file-chip"><span class="bullet-file">•</span><span>${escapeHtml(item.summary || 'Edited workspace files')}</span></div>`;
+      return `<div class="cli-file"><span class="cli-bullet ok">•</span><span class="cli-verb">Edited</span><span>${escapeHtml(item.summary || 'workspace files')}</span></div>`;
     }
-    const pills = changes
+    const links = changes
       .map((ch) => {
         const p = ch?.path || ch?.file || '';
-        const kind = ch?.kind ? `${ch.kind} ` : '';
+        const prefix = ch?.kind ? `${ch.kind} ` : '';
         const uri = toFileUri(p);
-        if (uri) {
-          return `<button type="button" class="file-link" data-file-uri="${escapeHtml(uri)}">${escapeHtml(kind + p)}</button>`;
-        }
-        return `<span class="inline-code">${escapeHtml(kind + p)}</span>`;
+        return uri
+          ? `<button type="button" class="file-link" data-file-uri="${escapeHtml(uri)}">${escapeHtml(prefix + p)}</button>`
+          : `<span>${escapeHtml(prefix + p)}</span>`;
       })
       .join(' ');
-    return `<div class="file-chip"><span class="bullet-file">•</span><span class="file-verb">Edited</span>${pills}</div>`;
+    return `<div class="cli-file"><span class="cli-bullet ok">•</span><span class="cli-verb">Edited</span>${links}</div>`;
   }
 
   if (item.kind === 'reasoning') {
-    return `<details class="think-card"><summary>• 推理摘要</summary><div class="think-body">${renderMarkdown(item.text || '')}</div></details>`;
+    const key = `${jobId}:${idx}`;
+    const isExpanded = state.expandedThinks.has(key);
+    const txt = String(item.text || '').trim();
+    if (!txt) return '';
+    return `
+      <div class="cli-think" data-expand-think="${escapeHtml(key)}" title="点击切换完整思考摘要" style="cursor:pointer;">
+        <span class="cli-bullet">◦</span>
+        <div class="cli-think-text ${isExpanded ? '' : 'clamped'}">${escapeHtml(txt)}</div>
+      </div>`;
   }
 
   if (item.kind === 'agent_message') {
-    return `<div class="agent-msg-card"><div class="agent-msg-head"><span class="bullet-agent">•</span><span>Codex</span></div>${renderMarkdown(item.text || '')}</div>`;
+    return `
+      <div class="cli-msg">
+        <span class="cli-bullet">•</span>
+        <div class="cli-msg-body md-prose">${renderMarkdown(item.text || '')}</div>
+      </div>`;
   }
 
   if (item.kind === 'error') {
-    const txt = String(item.text || '');
-    const isBenignConfigWarn = /ignoring \d+ unrecognized configuration setting/i.test(txt);
-    if (isBenignConfigWarn) {
-      return '';
-    }
-    return `<div class="err-card"><strong>错误</strong><pre>${escapeHtml(txt)}</pre></div>`;
-  }
-
-  if (item.kind === 'turn_done') {
-    const u = item.usage || {};
-    return `<div class="turn-footer">✓ 本轮完成 · in=${escapeHtml(u.input_tokens ?? 0)} (cached=${escapeHtml(u.cached_input_tokens ?? 0)}) · out=${escapeHtml(u.output_tokens ?? 0)}</div>`;
+    return `<div class="cli-err">${escapeHtml(item.text || '')}</div>`;
   }
 
   return '';
 }
 
-function buildTerminalLines(d) {
+function buildRawText(d) {
   if (Array.isArray(d.terminal_lines) && d.terminal_lines.length > 0) {
-    return d.terminal_lines;
+    return d.terminal_lines
+      .map((l) => `${l.ts ? `[${l.ts}] ` : ''}${l.text || ''}`)
+      .join('\n');
   }
-  const fallback = [];
-  if (d.session_id) {
-    fallback.push({ ts: '--:--:--', level: 'session', text: `[SESSION] thread_id=${d.session_id}` });
-  }
-  const events = Array.isArray(d.recent_events) ? d.recent_events : [];
-  for (const ev of events) {
-    fallback.push({ ts: '--:--:--', level: 'info', text: ev });
-  }
-  if (d.last_message) {
-    for (const l of String(d.last_message).split(/\r?\n/)) {
-      fallback.push({ ts: '--:--:--', level: 'agent', text: l });
-    }
-  }
-  return fallback;
+  const lines = [];
+  if (d.session_id) lines.push(`[SESSION] thread_id=${d.session_id}`);
+  for (const ev of d.recent_events || []) lines.push(ev);
+  if (d.last_message) lines.push('', d.last_message);
+  return lines.join('\n');
 }
 
-function renderDetail() {
-  const container = document.getElementById('detail-container');
-  if (!container) return;
+function renderViewport() {
+  const vp = document.getElementById('viewport');
+  const emptyEl = document.getElementById('viewport-empty');
+  const innerEl = document.getElementById('viewport-inner');
+  const footerStatusEl = document.getElementById('footer-status');
+  const copySessionBtn = document.getElementById('copy-session-btn');
+  const copyOutputBtn = document.getElementById('copy-output-btn');
+  const emptyVerEl = document.getElementById('empty-ver');
+
+  if (emptyVerEl && state.overview?.codex?.version) {
+    emptyVerEl.textContent = state.overview.codex.version;
+  }
+
   const d = state.selectedDetail;
   if (!d) {
-    container.innerHTML = `
-      <div class="empty-state">
-        <div>
-          <h3>选择一个 Codex 智能体</h3>
-          <p>默认展示类似 Codex CLI 的清晰排版实况，也可随时切到原始终端日志。</p>
-        </div>
-      </div>`;
+    emptyEl?.classList.remove('hidden');
+    innerEl?.classList.add('hidden');
+    if (footerStatusEl) footerStatusEl.textContent = state.overview?.codex?.version || '就绪';
+    copySessionBtn?.classList.add('hidden');
+    copyOutputBtn?.classList.add('hidden');
     return;
   }
 
-  const usage = d.usage
-    ? `in=${escapeHtml(d.usage.input_tokens ?? 0)} (cached=${escapeHtml(d.usage.cached_input_tokens ?? 0)}) / out=${escapeHtml(d.usage.output_tokens ?? 0)}`
-    : '—';
+  const wasNearBottom = vp ? vp.scrollHeight - vp.scrollTop - vp.clientHeight < 90 : false;
 
-  const cancelBtn =
-    d.status === 'running'
-      ? `<button class="btn btn-danger btn-sm" id="cancel-job-btn" data-job-id="${escapeHtml(d.job_id)}">终止进程</button>`
-      : '';
+  emptyEl?.classList.add('hidden');
+  innerEl?.classList.remove('hidden');
 
-  const copySessionBtn = d.session_id
-    ? `<button class="btn btn-sm" id="copy-session-btn" data-session="${escapeHtml(d.session_id)}">复制 Session</button>`
-    : '';
-
-  let bodyHtml = '';
-  if (state.activeTab === 'transcript') {
-    const items = getTranscriptItems(d);
-    const blocks = items.map(renderTranscriptItem).filter(Boolean).join('');
-    const runningHint =
-      d.status === 'running'
-        ? '<div class="running-pulse-bar"><span class="dot running"></span><span>Codex 正在执行中，实时同步输出...</span></div>'
-        : '';
-    bodyHtml = `
-      <div class="transcript-scroll" id="transcript-scroll">
-        <div class="session-banner">
-          <span><strong>Codex CLI</strong></span>
-          <span>·</span>
-          <span>${escapeHtml(d.model || 'default')} (${escapeHtml(d.reasoning_effort || 'default')})</span>
-          ${d.target_cwd ? `<span>·</span><span class="mono-path">${escapeHtml(d.target_cwd)}</span>` : ''}
-        </div>
-        ${blocks || '<div class="empty-inline">等待 Codex 输出内容...</div>'}
-        ${runningHint}
-      </div>`;
-  } else if (state.activeTab === 'report') {
-    bodyHtml = `
-      <div class="transcript-scroll">
-        ${
-          d.last_message
-            ? renderMarkdown(d.last_message)
-            : `<div class="empty-inline">${d.status === 'running' ? '正在等待 Codex 输出最终汇报...' : '（无最终汇报文本）'}</div>`
-        }
-      </div>`;
-  } else if (state.activeTab === 'raw') {
-    const termLines = buildTerminalLines(d);
-    const linesHtml = termLines.length
-      ? termLines
-          .map(
-            (line) =>
-              `<div class="term-line lvl-${escapeHtml(line.level || 'info')}"><span class="term-ts">${escapeHtml(line.ts || '')}</span><span class="term-txt">${escapeHtml(line.text || '')}</span></div>`
-          )
-          .join('')
-      : '<div class="term-line lvl-info"><span class="term-txt">等待 CLI 输出流...</span></div>';
-    bodyHtml = `
-      <div class="terminal-wrap">
-        <div class="terminal-bar">
-          <div class="terminal-dots">
-            <span class="tdot r"></span><span class="tdot y"></span><span class="tdot g"></span>
-            <span class="terminal-title">raw stdout/stderr (${termLines.length} 行)</span>
-          </div>
-          <div class="terminal-actions">
-            <label class="autoscroll-lbl">
-              <input type="checkbox" id="autoscroll-chk" ${state.autoScroll ? 'checked' : ''} />
-              自动滚屏
-            </label>
-            <button class="btn btn-dark btn-sm" id="copy-cli-btn">复制原始日志</button>
-          </div>
-        </div>
-        <div class="terminal-body" id="terminal-body">${linesHtml}</div>
-      </div>`;
+  if (state.viewMode === 'raw') {
+    const raw = buildRawText(d) || '等待 CLI 输出流...';
+    innerEl.innerHTML = `<pre class="raw-pre">${escapeHtml(raw)}</pre>`;
   } else {
-    bodyHtml = `<pre class="pre-box">${escapeHtml(d.prompt || '（无指令内容）')}</pre>`;
+    const codexVer = state.overview?.codex?.version || '';
+    const modelLine = [d.model || 'default', d.reasoning_effort || '', d.target_cwd || '']
+      .filter(Boolean)
+      .join(' · ');
+
+    const headerBox = `
+      <div class="cli-header-box">
+        <div class="cli-header-line1"><span>&gt;_ OpenAI Codex</span><span>${escapeHtml(codexVer)}</span></div>
+        <div class="cli-header-line2" title="${escapeHtml(modelLine)}">${escapeHtml(modelLine)}</div>
+      </div>`;
+
+    let promptHtml = '';
+    if (d.prompt) {
+      const longPrompt = d.prompt.length > 260 || d.prompt.split('\n').length > 4;
+      promptHtml = `
+        <div class="cli-prompt">
+          <div class="cli-prompt-text ${longPrompt && !state.promptExpanded ? 'clamped' : ''}"><span class="cli-prompt-prefix">&gt;</span>${escapeHtml(d.prompt)}</div>
+          ${longPrompt ? `<button type="button" class="inline-link-btn" id="toggle-prompt-btn">${state.promptExpanded ? '收起指令' : '展开全部指令'}</button>` : ''}
+        </div>`;
+    }
+
+    const items = getTranscriptItems(d);
+    const streamBlocks = items.map((it, idx) => renderCliItem(it, d.job_id, idx)).filter(Boolean).join('');
+    const workingLine =
+      d.status === 'running'
+        ? `<div class="cli-working-line"><span class="dot running"></span><span>Working (${escapeHtml(d.elapsed_sec ?? 0)}s)...</span></div>`
+        : '';
+
+    innerEl.innerHTML = `
+      ${headerBox}
+      ${promptHtml}
+      <div class="cli-stream">
+        ${streamBlocks || (d.status !== 'running' ? '<div style="color:var(--ink-muted);font-size:12.5px;">（无输出内容）</div>' : '')}
+        ${workingLine}
+      </div>`;
   }
 
-  container.innerHTML = `
-    <div class="detail-top">
-      <div class="detail-title-row">
-        <div>
-          <div class="detail-title">${escapeHtml(d.task_name || d.job_id)}</div>
-          <div class="detail-meta-line">
-            <span class="badge status-${escapeHtml(d.status)}">${escapeHtml(statusLabel(d.status))}</span>
-            <span class="badge">${escapeHtml(d.model || 'default')} · ${escapeHtml(d.reasoning_effort || 'default')}</span>
-            <span class="badge">${escapeHtml(d.elapsed_sec ?? 0)}s</span>
-            <span class="badge">tokens: ${usage}</span>
-          </div>
-        </div>
-        <div class="detail-btns">
-          ${copySessionBtn}
-          ${cancelBtn}
-        </div>
-      </div>
-    </div>
+  // Footer summary
+  if (footerStatusEl) {
+    const u = d.usage;
+    const cachePct =
+      u && u.input_tokens > 0
+        ? Math.round(((u.cached_input_tokens ?? 0) / u.input_tokens) * 100)
+        : 0;
+    const tokenStr = u
+      ? ` · ${formatTok(u.input_tokens)} in (${cachePct}% cached) · ${formatTok(u.output_tokens)} out`
+      : '';
+    if (d.status === 'running') {
+      footerStatusEl.textContent = `Running · ${d.elapsed_sec ?? 0}s${tokenStr}`;
+    } else if (d.status === 'completed') {
+      footerStatusEl.textContent = `✓ Worked for ${d.elapsed_sec ?? 0}s${tokenStr}`;
+    } else {
+      footerStatusEl.textContent = `${d.status} · ${d.elapsed_sec ?? 0}s${tokenStr}`;
+    }
+  }
 
-    <div class="tabs-bar">
-      <button class="tab-btn ${state.activeTab === 'transcript' ? 'active' : ''}" data-tab="transcript">对话与执行实况</button>
-      <button class="tab-btn ${state.activeTab === 'report' ? 'active' : ''}" data-tab="report">最终汇报</button>
-      <button class="tab-btn ${state.activeTab === 'raw' ? 'active' : ''}" data-tab="raw">原始日志</button>
-      <button class="tab-btn ${state.activeTab === 'prompt' ? 'active' : ''}" data-tab="prompt">派发指令</button>
-    </div>
+  if (copySessionBtn) copySessionBtn.classList.toggle('hidden', !d.session_id);
+  if (copyOutputBtn) {
+    copyOutputBtn.classList.toggle('hidden', !d.last_message && state.viewMode !== 'raw');
+  }
 
-    <div class="detail-body">
-      ${bodyHtml}
-    </div>
-  `;
-
-  if (state.autoScroll) {
-    if (state.activeTab === 'raw') {
-      const tb = document.getElementById('terminal-body');
-      if (tb) tb.scrollTop = tb.scrollHeight;
-    } else if (state.activeTab === 'transcript') {
-      const ts = document.getElementById('transcript-scroll');
-      if (ts && d.status === 'running') ts.scrollTop = ts.scrollHeight;
+  if (vp) {
+    if (state.pendingScrollToBottom) {
+      vp.scrollTop = d.status === 'running' ? vp.scrollHeight : 0;
+      state.pendingScrollToBottom = false;
+    } else if (wasNearBottom && (d.status === 'running' || state.viewMode === 'raw')) {
+      vp.scrollTop = vp.scrollHeight;
     }
   }
 }
@@ -791,7 +749,8 @@ async function fetchSelectedDetail() {
   const nextJson = JSON.stringify(detail);
   if (prevJson !== nextJson) {
     state.selectedDetail = detail;
-    renderDetail();
+    renderTopBar();
+    renderViewport();
   }
 }
 
@@ -808,18 +767,100 @@ async function refreshAll() {
   }
 }
 
+function setPopover(which) {
+  state.openPopover = state.openPopover === which ? null : which;
+  const backdrop = document.getElementById('popover-backdrop');
+  const sessionPop = document.getElementById('session-popover');
+  const modelPop = document.getElementById('model-popover');
+  const sessionBtn = document.getElementById('session-picker-btn');
+  const modelBtn = document.getElementById('model-picker-btn');
+
+  backdrop?.classList.toggle('hidden', !state.openPopover);
+  sessionPop?.classList.toggle('hidden', state.openPopover !== 'sessions');
+  modelPop?.classList.toggle('hidden', state.openPopover !== 'models');
+  sessionBtn?.setAttribute('aria-expanded', String(state.openPopover === 'sessions'));
+  modelBtn?.setAttribute('aria-expanded', String(state.openPopover === 'models'));
+
+  if (state.openPopover === 'sessions') {
+    setTimeout(() => document.getElementById('session-search')?.focus(), 20);
+  }
+}
+
+function closePopovers() {
+  if (!state.openPopover) return;
+  state.openPopover = null;
+  document.getElementById('popover-backdrop')?.classList.add('hidden');
+  document.getElementById('session-popover')?.classList.add('hidden');
+  document.getElementById('model-popover')?.classList.add('hidden');
+  document.getElementById('session-picker-btn')?.setAttribute('aria-expanded', 'false');
+  document.getElementById('model-picker-btn')?.setAttribute('aria-expanded', 'false');
+}
+
 async function saveRouting(payload) {
   try {
     await callAppTool('codex_app_update_routing', payload);
     state.routingDirty = false;
     await fetchOverview();
-    showToast('已更新 GPT 模型默认调配');
+    closePopovers();
+    showToast('已更新默认 GPT 模型配置');
   } catch (err) {
     showToast(`保存失败: ${err.message}`);
   }
 }
 
 function bindEvents() {
+  document.getElementById('session-picker-btn')?.addEventListener('click', () => {
+    setPopover('sessions');
+  });
+
+  document.getElementById('model-picker-btn')?.addEventListener('click', () => {
+    setPopover('models');
+  });
+
+  document.getElementById('popover-backdrop')?.addEventListener('click', closePopovers);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closePopovers();
+  });
+
+  document.getElementById('raw-toggle-btn')?.addEventListener('click', () => {
+    state.viewMode = state.viewMode === 'raw' ? 'cli' : 'raw';
+    renderTopBar();
+    renderViewport();
+  });
+
+  document.getElementById('stop-job-btn')?.addEventListener('click', async () => {
+    const jobId = state.selectedDetail?.job_id || state.selectedJobId;
+    if (!jobId) return;
+    try {
+      await callAppTool('codex_app_cancel_job', { job_id: jobId });
+      showToast('已发送终止信号');
+      await refreshAll();
+    } catch (err) {
+      showToast(`终止失败: ${err.message}`);
+    }
+  });
+
+  document.getElementById('session-search')?.addEventListener('input', (e) => {
+    state.search = e.target.value;
+    renderSessionList();
+  });
+
+  document.getElementById('session-list')?.addEventListener('click', async (e) => {
+    const item = e.target.closest('.pop-item[data-job-id]');
+    if (!item) return;
+    const jobId = item.getAttribute('data-job-id');
+    if (jobId) {
+      state.selectedJobId = jobId;
+      state.promptExpanded = false;
+      state.pendingScrollToBottom = true;
+      closePopovers();
+      renderSessionList();
+      renderTopBar();
+      await fetchSelectedDetail().catch(() => {});
+    }
+  });
+
   document.getElementById('default-model-select')?.addEventListener('change', () => {
     state.routingDirty = true;
   });
@@ -840,49 +881,42 @@ function bindEvents() {
   document.getElementById('preset-chips')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-preset-model]');
     if (!btn) return;
-    const defaultModel = btn.getAttribute('data-preset-model') || null;
-    const defaultReasoningEffort = btn.getAttribute('data-preset-effort') || null;
-    saveRouting({ defaultModel, defaultReasoningEffort });
+    saveRouting({
+      defaultModel: btn.getAttribute('data-preset-model') || null,
+      defaultReasoningEffort: btn.getAttribute('data-preset-effort') || null,
+    });
   });
 
-  document.getElementById('search-input')?.addEventListener('input', (e) => {
-    state.search = e.target.value;
-    renderTree();
-  });
+  document.getElementById('viewport')?.addEventListener('click', async (e) => {
+    if (e.target.closest('#toggle-prompt-btn')) {
+      state.promptExpanded = !state.promptExpanded;
+      renderViewport();
+      return;
+    }
 
-  document.getElementById('status-filter')?.addEventListener('change', (e) => {
-    state.statusFilter = e.target.value;
-    renderTree();
-  });
-
-  document.getElementById('tree-container')?.addEventListener('click', async (e) => {
-    const row = e.target.closest('.agent-row');
-    if (row) {
-      const jobId = row.getAttribute('data-job-id');
-      if (jobId) {
-        state.selectedJobId = jobId;
-        renderTree();
-        await fetchSelectedDetail().catch(() => {});
+    const expandOutBtn = e.target.closest('[data-expand-out]');
+    if (expandOutBtn) {
+      const key = expandOutBtn.getAttribute('data-expand-out');
+      if (key) {
+        if (state.expandedOutputs.has(key)) state.expandedOutputs.delete(key);
+        else state.expandedOutputs.add(key);
+        renderViewport();
       }
       return;
     }
-    const header = e.target.closest('.group-header');
-    if (header) {
-      const card = header.closest('.group-card');
-      const groupName = card?.getAttribute('data-group');
-      if (groupName) {
-        if (state.collapsedGroups.has(groupName)) {
-          state.collapsedGroups.delete(groupName);
-        } else {
-          state.collapsedGroups.add(groupName);
-        }
-        renderTree();
-      }
-    }
-  });
 
-  document.getElementById('detail-container')?.addEventListener('click', async (e) => {
-    const fileBtn = e.target.closest('.file-link');
+    const expandThink = e.target.closest('[data-expand-think]');
+    if (expandThink) {
+      const key = expandThink.getAttribute('data-expand-think');
+      if (key) {
+        if (state.expandedThinks.has(key)) state.expandedThinks.delete(key);
+        else state.expandedThinks.add(key);
+        renderViewport();
+      }
+      return;
+    }
+
+    const fileBtn = e.target.closest('.file-link[data-file-uri]');
     if (fileBtn) {
       const uri = fileBtn.getAttribute('data-file-uri');
       if (uri) {
@@ -894,76 +928,45 @@ function bindEvents() {
             },
             ToggleAuxPaneResultSchema
           );
-          if (res?.isError) {
-            showToast('当前视图不支持侧栏打开文件');
-          }
+          if (res?.isError) showToast('当前视图不支持打开文件');
         } catch {
-          showToast('打开文件失败（或当前为全屏视图）');
+          showToast('打开文件失败');
         }
       }
       return;
     }
 
-    const extLink = e.target.closest('.ext-link');
+    const extLink = e.target.closest('.ext-link[data-ext-url]');
     if (extLink) {
       e.preventDefault();
       const url = extLink.getAttribute('data-ext-url');
-      if (url) {
-        await app.openLink({ url }).catch(() => {});
-      }
-      return;
-    }
-
-    const tabBtn = e.target.closest('.tab-btn');
-    if (tabBtn) {
-      state.activeTab = tabBtn.getAttribute('data-tab') || 'transcript';
-      renderDetail();
-      return;
-    }
-
-    const copySessionBtn = e.target.closest('#copy-session-btn');
-    if (copySessionBtn) {
-      const sid = copySessionBtn.getAttribute('data-session');
-      if (sid && (await copyText(sid))) {
-        showToast(`已复制 Session: ${sid}`);
-      }
-      return;
-    }
-
-    const copyCliBtn = e.target.closest('#copy-cli-btn');
-    if (copyCliBtn && state.selectedDetail) {
-      const text = buildTerminalLines(state.selectedDetail)
-        .map((l) => `${l.ts ? `[${l.ts}] ` : ''}${l.text}`)
-        .join('\n');
-      if (await copyText(text)) {
-        showToast('已复制原始日志');
-      }
-      return;
-    }
-
-    const cancelBtn = e.target.closest('#cancel-job-btn');
-    if (cancelBtn) {
-      const jobId = cancelBtn.getAttribute('data-job-id');
-      if (jobId) {
-        try {
-          await callAppTool('codex_app_cancel_job', { job_id: jobId });
-          showToast('已发送终止信号');
-          await refreshAll();
-        } catch (err) {
-          showToast(`终止失败: ${err.message}`);
-        }
-      }
+      if (url) await app.openLink({ url }).catch(() => {});
     }
   });
 
-  document.getElementById('detail-container')?.addEventListener('change', (e) => {
-    if (e.target && e.target.id === 'autoscroll-chk') {
-      state.autoScroll = Boolean(e.target.checked);
+  document.getElementById('copy-session-btn')?.addEventListener('click', async () => {
+    const sid = state.selectedDetail?.session_id;
+    if (sid && (await copyText(sid))) {
+      showToast(`已复制 Session: ${sid}`);
+    }
+  });
+
+  document.getElementById('copy-output-btn')?.addEventListener('click', async () => {
+    const d = state.selectedDetail;
+    if (!d) return;
+    const text = state.viewMode === 'raw' ? buildRawText(d) : d.last_message || '';
+    if (text && (await copyText(text))) {
+      showToast(state.viewMode === 'raw' ? '已复制原始日志' : '已复制输出内容');
     }
   });
 }
 
-// Register MCP App handlers BEFORE app.connect() so no notification is missed.
+function applyTheme(ctx) {
+  const theme = ctx?.theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', theme);
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+}
+
 app.ontoolinput = () => {};
 
 app.ontoolresult = (result) => {
@@ -974,25 +977,19 @@ app.ontoolresult = (result) => {
   }
 };
 
-app.onhostcontextchanged = (ctx) => {
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+app.onhostcontextchanged = applyTheme;
 
 async function init() {
   bindEvents();
   await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-
+  applyTheme(app.getHostContext());
   await refreshAll();
   setInterval(refreshAll, 1500);
 }
 
 init().catch((err) => {
-  const container = document.getElementById('detail-container');
-  if (container) {
-    container.innerHTML = `<div class="empty-state"><div><h3>初始化失败</h3><p>${escapeHtml(err.message)}</p></div></div>`;
+  const emptyEl = document.getElementById('viewport-empty');
+  if (emptyEl) {
+    emptyEl.innerHTML = `<div class="cli-header-box"><div class="cli-header-line1"><span>&gt;_ OpenAI Codex</span><span>Error</span></div><div class="cli-header-line2">${escapeHtml(err.message)}</div></div>`;
   }
 });
