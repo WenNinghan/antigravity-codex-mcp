@@ -75,6 +75,32 @@
 
 ---
 
+## 🖥 界面实拍与自动化测试实证
+
+下面截图直接由已编译控制台 [`dist/console.html`](./dist/console.html) 与真实测试命令输出在 `2× Retina` 下抓取（可运行 `node scripts/capture-showcase.mjs` 复现）：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Workbook 线性协作进行中（自动对抗审查 → 定点返工）</strong><br/>
+      <sub>历史步骤自动折叠并带 <code>REWORK</code> 标签，当前步骤直接内联展示测试与推理实况</sub><br/><br/>
+      <img src="./docs/assets/console_workbook_live.png" alt="Workbook Linear Console Live View" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>纯净 Codex CLI 只读审计直出流</strong><br/>
+      <sub>无多余边框与原始 Markdown 噪点，直接呈现沙箱复现证据与可跳转文件链接</sub><br/><br/>
+      <img src="./docs/assets/console_cli_stream.png" alt="Clean Codex CLI Stream View" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="./docs/assets/test_verification_proof.png" alt="Verified Automated Test Output" width="94%" /><br/>
+  <sub>实测验证全绿：<code>test/unit.test.mjs</code>（16/16）、<code>MiniStore</code> 核心 + 深水区对抗盲测（22/22）与 MCP App 集成校验（5/5）</sub>
+</p>
+
+---
+
 ## 🏗 系统架构
 
 ```mermaid
@@ -297,6 +323,7 @@ antigravity-codex-mcp/
 │   └── console.html             # 预编译单文件 MCP App 控制台（开箱即用）
 ├── scripts/
 │   ├── build-app.mjs            # esbuild 控制台单文件构建脚本
+│   ├── capture-showcase.mjs     # 无头浏览器 2× Retina 界面与测试截图脚本
 │   ├── editorial_style.py       # 出版级图表规范与自动 QA 门禁模块
 │   └── generate-quality-chart.py# 盲测质量图表生成脚本
 ├── benchmark/
