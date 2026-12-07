@@ -19,7 +19,9 @@ flowchart TD
 
 - **执行与分组。** `src/job-manager.mjs` 为每次执行分配 `job_id`。多个任务可共用 `group`，用 `task_name` 区分。默认锚点模式下，`codex_run` 用 `-C` 指向锚点目录。目标目录与锚点不同时，服务用 `--add-dir` 加入目标目录，并把目标路径写入提示词。设置 `use_anchor_project: false` 时直接在目标目录启动，`worktree: true` 也会关闭锚点模式。
 - **持久化。** `src/ledger.mjs` 将运行摘要写入 `<ANCHOR_DIR>/_runs/index.json`，按启动时间保留最近 500 条；每个任务的详情单独写入 `_runs/jobs/<job_id>.json`。服务启动时，将索引中遗留的 `running` 记录标为 `interrupted`。历史记录可用于回查，继续对话则需要 Codex 的 `session_id`。
-- **原生控制台。** `codex_dashboard` 返回摘要和结构化概览，并声明 Antigravity 的 `aux_pane` 与 `global` 入口。宿主从 MCP 资源加载 HTML，面板通过 App 工具每 1.5 秒轮询任务树和选中任务的详情。独立 HTTP 看板另有启动入口 `src/dashboard-standalone.mjs`。
+- **原生控制台。** `codex_dashboard` 返回摘要和结构化概览，并声明 Antigravity 的 `aux_pane` 与 `global` 入口。宿主从 MCP 资源加载 HTML，面板通过 App 工具每 1.5 秒轮询任务树与 Workbook 详情。独立 HTTP 看板另有启动入口 `src/dashboard-standalone.mjs`。
+
+![Workbook 线性协作控制台](./assets/console_workbook_live.png)
 
 ## MCP 工具与资源清单
 

@@ -11,6 +11,7 @@
 [![Codex CLI](https://img.shields.io/badge/OpenAI%20Codex%20CLI-0.174%2B-A73859?style=flat-square)](./src/codex-locator.mjs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-7893A4?style=flat-square)](./LICENSE)
 
+[界面实拍](#-界面实拍) ·
 [盲测质量实证](#-盲测质量与抓错能力实证) ·
 [系统架构](#-系统架构) ·
 [核心能力](#-核心能力一览) ·
@@ -33,7 +34,28 @@
 
 - **Antigravity（Gemini 主控）** 担任 **Chief Orchestrator**：负责读懂需求、架构拆解、划分无冲突文件域、动态选择 GPT 模型与推理强度，并用独立隐藏测试与跨模型审查验收结果。
 - **本机 Codex CLI 集群** 担任 **Execution Workers**：在严格沙箱与持久化账本下并发执行只读审计、代码落地、单元测试与 Git 审查；遇到深水区缺陷时，通过 `codex_resume` 回到原会话定点返工闭环。
-- **原生侧边栏控制台（MCP App）**：直接在 Antigravity 右侧边栏 / 全局入口渲染富排版卡片终端，无需切出 IDE。
+- **原生侧边栏控制台（MCP App）**：直接在 Antigravity 右侧边栏 / 全局入口渲染极简 Workbook 线性终端与纯 Codex CLI 实况流，无需切出 IDE。
+
+---
+
+## 🖥 界面实拍
+
+以下截图直接由已编译控制台 [`dist/console.html`](./dist/console.html) 在 `2× Retina` 下抓取（可运行 `node scripts/capture-showcase.mjs` 复现）：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Workbook 线性协作进行中（自动对抗审查 → 定点返工）</strong><br/>
+      <sub>历史步骤自动折叠并带 <code>REWORK</code> 结论标签，当前步骤直接内联展示测试与推理实况</sub><br/><br/>
+      <img src="./docs/assets/console_workbook_live.png" alt="Workbook Linear Console Live View" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>纯净 Codex CLI 只读审计直出流</strong><br/>
+      <sub>无多余边框与原始 Markdown 噪点，直接呈现沙箱复现证据与可跳转文件链接</sub><br/><br/>
+      <img src="./docs/assets/console_cli_stream.png" alt="Clean Codex CLI Stream View" />
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -73,30 +95,11 @@
 - [docs/QUALITY_BENCHMARK.md](./docs/QUALITY_BENCHMARK.md) — 完整质量与抓错盲测报告
 - [docs/BENCHMARK.md](./docs/BENCHMARK.md) — 并发加速比（最高 `2.29×`）与 Prompt 缓存命中率（`83%–89.5%`）遥测
 
----
-
-## 🖥 界面实拍与自动化测试实证
-
-下面截图直接由已编译控制台 [`dist/console.html`](./dist/console.html) 与真实测试命令输出在 `2× Retina` 下抓取（可运行 `node scripts/capture-showcase.mjs` 复现）：
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Workbook 线性协作进行中（自动对抗审查 → 定点返工）</strong><br/>
-      <sub>历史步骤自动折叠并带 <code>REWORK</code> 标签，当前步骤直接内联展示测试与推理实况</sub><br/><br/>
-      <img src="./docs/assets/console_workbook_live.png" alt="Workbook Linear Console Live View" />
-    </td>
-    <td width="50%" valign="top">
-      <strong>纯净 Codex CLI 只读审计直出流</strong><br/>
-      <sub>无多余边框与原始 Markdown 噪点，直接呈现沙箱复现证据与可跳转文件链接</sub><br/><br/>
-      <img src="./docs/assets/console_cli_stream.png" alt="Clean Codex CLI Stream View" />
-    </td>
-  </tr>
-</table>
+<br/>
 
 <p align="center">
   <img src="./docs/assets/test_verification_proof.png" alt="Verified Automated Test Output" width="94%" /><br/>
-  <sub>实测验证全绿：<code>test/unit.test.mjs</code>（16/16）、<code>MiniStore</code> 核心 + 深水区对抗盲测（22/22）与 MCP App 集成校验（5/5）</sub>
+  <sub>真实自动化验证全绿：<code>test/unit.test.mjs</code>（16/16）、<code>MiniStore</code> 核心 + 深水区对抗盲测（22/22）与 MCP App 集成校验（5/5）</sub>
 </p>
 
 ---
