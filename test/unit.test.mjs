@@ -13,6 +13,11 @@ import {
   getRoutingSettings, resolveEffectiveModelConfig, updateRoutingSettings,
 } from '../src/models-catalog.mjs';
 import { getCodexInfo } from '../src/codex-locator.mjs';
+import {
+  createWorkbookEngine,
+  markStaleRunningWorkbooksInterrupted,
+  parseReviewVerdict,
+} from '../src/workbook-engine.mjs';
 
 const tempParent = process.env.CODEX_TEMP_DIR || os.tmpdir();
 fs.mkdirSync(tempParent, { recursive: true });
@@ -233,4 +238,193 @@ test('forced refresh falls back to PATH when the configured binary is missing', 
       codexHome: process.env.CODEX_HOME,
     });
   });
+});
+
+function createMockJobDeps(handlers = {}) {
+  let seq = 0;
+  const mockJobs = new Map();
+  const calls = [];
+
+  async function spawnMock(kind, params) {
+    seq += 1;
+    const jobId = `mock_job_${seq}`;
+    const sessionId = `mock_sess_${seq}`;
+    calls.push({ kind, params, jobId, sessionId });
+
+    const job = {
+      job_id: jobId,
+      session_id: params.session_id || sessionId,
+      status: 'running',
+      model: params.model || 'default',
+      reasoning_effort: params.reasoning_effort || 'default',
+      elapsed_sec: 0.05,
+      usage: { input_tokens: 100, cached_input_tokens: 50, output_tokens: 20 },
+      last_message: '',
+      error: null,
+      donePromise: null,
+    };
+
+    const handler = handlers[params.task_name] || handlers.default;
+    job.donePromise = (async () => {
+      await new Promise((r) => setTimeout(r, 8));
+      if (job.status === 'cancelled') return job;
+      const outcome = handler ? await handler(params, calls) : { last_message: 'ok' };
+      if (job.status !== 'cancelled') {
+        job.status = outcome?.status || 'completed';
+        job.last_message = outcome?.last_message ?? '';
+        job.error = outcome?.error ?? null;
+      }
+      return job;
+    })();
+
+    mockJobs.set(jobId, job);
+    return {
+      job_id: jobId,
+      session_id: job.session_id,
+      status: 'running',
+      model: job.model,
+      reasoning_effort: job.reasoning_effort,
+    };
+  }
+
+  return {
+    calls,
+    deps: {
+      startExec: (params) => spawnMock('exec', params),
+      startResume: (params) => spawnMock('resume', params),
+      waitForJob: async (jobId) => {
+        const j = mockJobs.get(jobId);
+        await j.donePromise;
+        return { ...j };
+      },
+      cancelJob: async ({ job_id }) => {
+        const j = mockJobs.get(job_id);
+        if (j && j.status === 'running') j.status = 'cancelled';
+        return { ...j };
+      },
+      getLiveJobDetail: (jobId) => mockJobs.get(jobId) || null,
+    },
+  };
+}
+
+test('parseReviewVerdict resolves PASS, REWORK, FAIL, and honors the final verdict line', () => {
+  assert.equal(parseReviewVerdict('Looks solid.\nVERDICT: PASS'), 'PASS');
+  assert.equal(parseReviewVerdict('Earlier thought VERDICT: PASS\nFound bug.\nverdict：rework'), 'REWORK');
+  assert.equal(parseReviewVerdict('VERDICT: FAIL'), 'REWORK');
+  assert.equal(parseReviewVerdict('No explicit verdict marker'), 'UNKNOWN');
+});
+
+test('workbook implement_review_loop skips rework and verify when step-2 passes', async () => {
+  const { deps, calls } = createMockJobDeps({
+    '01 · 核心实现与自测': () => ({ last_message: 'Implemented feature cleanly.' }),
+    '02 · 跨模型对抗审查': () => ({ last_message: 'All checks passed.\nVERDICT: PASS' }),
+  });
+  const engine = createWorkbookEngine(deps);
+
+  const summary = await engine.startWorkbook({
+    title: 'First-Pass Feature',
+    goal: 'Build widget X',
+    cwd: anchor,
+    mode: 'implement_review_loop',
+    wait_seconds: 10,
+  });
+
+  assert.equal(summary.status, 'completed');
+  assert.equal(calls.length, 2);
+  assert.equal(summary.steps[0].status, 'completed');
+  assert.equal(summary.steps[1].verdict, 'PASS');
+  assert.equal(summary.steps[2].status, 'skipped');
+  assert.equal(summary.steps[3].status, 'skipped');
+});
+
+test('workbook implement_review_loop auto-relays rework via startResume and runs final verification', async () => {
+  const { deps, calls } = createMockJobDeps({
+    '01 · 核心实现与自测': () => ({ last_message: 'Initial implementation complete.' }),
+    '02 · 跨模型对抗审查': () => ({ last_message: 'Found ABA bug in edge case.\nVERDICT: REWORK' }),
+    '03 · 原会话定点返工': (params) => {
+      assert.ok(params.prompt.includes('Found ABA bug in edge case.'), 'rework prompt must include review findings');
+      return { last_message: 'Fixed ABA bug + added regression test.' };
+    },
+    '04 · 复核验收': (params) => {
+      assert.ok(params.prompt.includes('Fixed ABA bug'), 'verify prompt must include rework report');
+      return { last_message: 'Verified clean.\nVERDICT: PASS' };
+    },
+  });
+  const engine = createWorkbookEngine(deps);
+
+  const summary = await engine.startWorkbook({
+    title: 'ABA Fix Feature',
+    goal: 'Build OCC store',
+    cwd: anchor,
+    mode: 'implement_review_loop',
+    wait_seconds: 10,
+  });
+
+  assert.equal(summary.status, 'completed');
+  assert.equal(calls.length, 4);
+  assert.equal(calls[2].kind, 'resume');
+  assert.equal(calls[2].params.session_id, calls[0].sessionId);
+  assert.deepEqual(
+    summary.steps.map((s) => s.status),
+    ['completed', 'completed', 'completed', 'completed']
+  );
+  assert.equal(summary.steps[3].verdict, 'PASS');
+
+  const appDetail = engine.getWorkbookDetailForApp(summary.workbook_id);
+  assert.equal(appDetail.steps.length, 4);
+  assert.ok(appDetail.steps[0].job_detail && appDetail.steps[3].job_detail);
+});
+
+test('workbook dual_audit launches audits concurrently and injects both outputs into synthesis', async () => {
+  const { deps, calls } = createMockJobDeps({
+    '01 · 安全与并发专项审计': () => ({ last_message: 'Security finding S1' }),
+    '02 · 状态机与边界专项审计': () => ({ last_message: 'State finding M1' }),
+    '03 · 去重汇总与优先级报告': (params) => {
+      assert.ok(params.prompt.includes('Security finding S1'));
+      assert.ok(params.prompt.includes('State finding M1'));
+      return { last_message: 'Unified P0 report\nVERDICT: REWORK' };
+    },
+  });
+  const engine = createWorkbookEngine(deps);
+
+  const summary = await engine.startWorkbook({
+    title: 'Dual Audit',
+    goal: 'Audit entire repo',
+    cwd: anchor,
+    mode: 'dual_audit',
+    wait_seconds: 10,
+  });
+
+  assert.equal(summary.status, 'completed');
+  assert.equal(calls.length, 3);
+  assert.equal(summary.steps[2].verdict, 'REWORK');
+});
+
+test('markStaleRunningWorkbooksInterrupted transitions abandoned running workbooks on disk', () => {
+  const wbDir = path.join(anchor, '_runs', 'workbooks');
+  const staleWb = {
+    workbook_id: 'wb_stale_1',
+    title: 'Aborted WB',
+    group: 'WB · Aborted',
+    mode: 'implement_review_loop',
+    cwd: anchor,
+    status: 'running',
+    created_at_ms: 1000,
+    started_at_ms: 1000,
+    steps: [
+      { id: 'step-1', title: 'Step 1', role: 'implement', status: 'running' },
+      { id: 'step-2', title: 'Step 2', role: 'review', status: 'pending' },
+    ],
+  };
+  writeJsonAtomic(path.join(wbDir, 'wb_stale_1.json'), staleWb);
+  writeJsonAtomic(path.join(wbDir, 'index.json'), [{ workbook_id: 'wb_stale_1', status: 'running' }]);
+
+  markStaleRunningWorkbooksInterrupted(new Set());
+
+  const recoveredIndex = readJson(path.join(wbDir, 'index.json'));
+  const recoveredFull = readJson(path.join(wbDir, 'wb_stale_1.json'));
+  assert.equal(recoveredIndex[0].status, 'interrupted');
+  assert.equal(recoveredFull.status, 'interrupted');
+  assert.equal(recoveredFull.steps[0].status, 'interrupted');
+  assert.equal(recoveredFull.steps[1].status, 'cancelled');
 });

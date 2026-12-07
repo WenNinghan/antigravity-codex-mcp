@@ -95,11 +95,11 @@ async function main() {
     const initRes = await client.request('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'mcp-app-test', version: '2.1.0' },
+      clientInfo: { name: 'mcp-app-test', version: '2.2.0' },
     });
     assert.ok(initRes.capabilities?.tools, 'missing tools capability');
     assert.ok(initRes.capabilities?.resources, 'missing resources capability');
-    assert.equal(initRes.serverInfo?.version, '2.1.0');
+    assert.equal(initRes.serverInfo?.version, '2.2.0');
     client.notify('notifications/initialized', {});
     console.log('   PASS initialize:', JSON.stringify(initRes.capabilities));
 
@@ -119,12 +119,15 @@ async function main() {
       'codex_app_job_detail',
       'codex_app_update_routing',
       'codex_app_cancel_job',
+      'codex_app_workbook_detail',
+      'codex_app_cancel_workbook',
     ]) {
       const t = toolsByName.get(appToolName);
       assert.ok(t, `missing app-only tool ${appToolName}`);
       assert.deepEqual(t._meta?.ui?.visibility, ['app']);
     }
-    console.log('   PASS tools/list metadata & 4 app-only tools');
+    assert.ok(toolsByName.has('codex_workbook'), 'missing codex_workbook tool');
+    console.log('   PASS tools/list metadata, codex_workbook & 6 app-only tools');
 
     console.log('3. Checking resources/list & resources/read...');
     const resList = await client.request('resources/list', {});
@@ -140,8 +143,11 @@ async function main() {
     const content = resRead.contents?.[0];
     assert.equal(content?.mimeType, 'text/html;profile=mcp-app');
     assert.ok(
-      content?.text && content.text.includes('Codex 终端监控') && content.text.includes('codex_app_overview'),
-      'resources/read HTML missing bundled console UI'
+      content?.text &&
+        content.text.includes('Codex 终端监控') &&
+        content.text.includes('codex_app_overview') &&
+        content.text.includes('codex_app_workbook_detail'),
+      'resources/read HTML missing bundled Workbook console UI'
     );
     console.log('   PASS resources/read length:', content.text.length, 'chars');
 
@@ -184,15 +190,24 @@ async function main() {
       `   PASS terminal_lines (${detail.terminal_lines.length} lines) & transcript_items (${detail.transcript_items.length} items)`
     );
 
-    console.log('5. Checking codex_dashboard structuredContent...');
+    console.log('5. Checking codex_dashboard & codex_workbook structuredContent...');
     const dashRaw = await client.request('tools/call', {
       name: 'codex_dashboard',
       arguments: {},
     });
     assert.equal(dashRaw.isError, false);
     assert.ok(Array.isArray(dashRaw.structuredContent?.groups), 'missing structuredContent.groups');
+    assert.ok(Array.isArray(dashRaw.structuredContent?.workbooks), 'missing structuredContent.workbooks');
     assert.ok(Array.isArray(dashRaw.structuredContent?.modelsCatalog?.models), 'missing structuredContent.modelsCatalog');
-    console.log('   PASS codex_dashboard structuredContent');
+
+    const wbListRaw = await client.request('tools/call', {
+      name: 'codex_workbook',
+      arguments: { action: 'status' },
+    });
+    assert.equal(wbListRaw.isError, false);
+    const wbList = JSON.parse(wbListRaw.content[0].text);
+    assert.ok(Array.isArray(wbList.workbooks), 'missing workbooks array in codex_workbook status');
+    console.log('   PASS codex_dashboard & codex_workbook status');
 
     console.log('ALL MCP APP TESTS PASSED');
   } finally {

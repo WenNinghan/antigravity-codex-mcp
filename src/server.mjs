@@ -16,6 +16,13 @@ import {
 } from './job-manager.mjs';
 import { getAnchorDir } from './ledger.mjs';
 import { getModelsCatalog, updateRoutingSettings } from './models-catalog.mjs';
+import {
+  cancelWorkbook,
+  getWorkbookDetailForApp,
+  getWorkbookStatus,
+  listWorkbooksSummary,
+  startWorkbook,
+} from './workbook-engine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_HTML_PATH = path.resolve(__dirname, '..', 'dist', 'console.html');
@@ -325,6 +332,83 @@ const TOOLS = [
     },
   },
   {
+    name: 'codex_workbook',
+    description:
+      'Run or inspect an autonomous multi-step Codex collaboration Workbook (e.g., implement -> cross-model adversarial review -> in-session resume rework -> verify, or concurrent dual-domain audit -> synthesis). Supports actions: "start", "status", "cancel".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['start', 'status', 'cancel'],
+          description: 'Defaults to "start" when goal/steps are provided, otherwise "status".',
+        },
+        title: {
+          type: 'string',
+          description: 'Short workbook title shown in the live console.',
+        },
+        goal: {
+          type: 'string',
+          description: 'High-level goal / specification for built-in autonomous workflows.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Absolute path to the target working directory (required for action="start").',
+        },
+        mode: {
+          type: 'string',
+          enum: ['implement_review_loop', 'dual_audit', 'custom'],
+          default: 'implement_review_loop',
+          description:
+            'Autonomous workflow mode: "implement_review_loop" (default), "dual_audit" (parallel audits + synthesis), or "custom".',
+        },
+        implement_model: {
+          type: 'string',
+          description: 'Optional GPT model slug for implement/rework/state-audit steps (default: gpt-6.2-astra).',
+        },
+        review_model: {
+          type: 'string',
+          description: 'Optional GPT model slug for adversarial review/verify/security-audit steps (default: gpt-6.2-sol).',
+        },
+        steps: {
+          type: 'array',
+          description: 'Custom DAG step definitions when mode="custom".',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              role: { type: 'string' },
+              prompt: { type: 'string' },
+              model: { type: 'string' },
+              reasoning_effort: { type: 'string', enum: REASONING_EFFORTS },
+              preset: { type: 'string', enum: ['fast', 'balanced', 'deep', 'ultra'] },
+              sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+              depends_on: { type: 'array', items: { type: 'string' } },
+              resume_from_step: { type: 'string' },
+              condition: { type: 'object' },
+            },
+            required: ['prompt'],
+          },
+        },
+        workbook_id: {
+          type: 'string',
+          description: 'Workbook ID to inspect or cancel.',
+        },
+        use_anchor_project: {
+          type: 'boolean',
+          default: true,
+          description: 'Keep session records anchored in CODEX_ANCHOR_DIR.',
+        },
+        wait_seconds: {
+          type: 'number',
+          default: 0,
+          description: 'Seconds to wait for workbook completion before returning snapshot (0..600).',
+        },
+      },
+    },
+  },
+  {
     name: 'codex_dashboard',
     title: 'Codex 终端监控',
     description:
@@ -407,6 +491,30 @@ const TOOLS = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'codex_app_workbook_detail',
+    description: 'Internal MCP App live Workbook detail with hydrated step job streams.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workbook_id: { type: 'string' },
+      },
+      required: ['workbook_id'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_cancel_workbook',
+    description: 'Internal MCP App running Workbook canceller.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workbook_id: { type: 'string' },
+      },
+      required: ['workbook_id'],
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 function writeMessage(obj) {
@@ -462,13 +570,33 @@ async function handleToolCall(name, args) {
         withStructured: false,
       };
     }
+    case 'codex_workbook': {
+      const action =
+        args?.action ||
+        (args?.goal || (Array.isArray(args?.steps) && args.steps.length > 0) ? 'start' : 'status');
+      if (action === 'start') {
+        return { data: await startWorkbook(args), withStructured: false };
+      }
+      if (action === 'cancel') {
+        if (!args?.workbook_id) throw new Error('workbook_id is required for action="cancel".');
+        return { data: await cancelWorkbook(args.workbook_id), withStructured: false };
+      }
+      if (action === 'status') {
+        return { data: await getWorkbookStatus(args), withStructured: false };
+      }
+      throw new Error(`Unsupported codex_workbook action: ${action}`);
+    }
     case 'codex_dashboard': {
-      const overview = getOverviewData(null);
+      const overview = {
+        ...getOverviewData(null),
+        workbooks: listWorkbooksSummary(),
+      };
       return {
         data: {
           panel: 'Codex 终端监控',
           anchor_dir: overview.anchorDir,
           groups_count: overview.groups.length,
+          workbooks_count: overview.workbooks.length,
           running_count: overview.totals.running,
           total_jobs: overview.totals.total,
         },
@@ -489,7 +617,10 @@ async function handleToolCall(name, args) {
       };
     }
     case 'codex_app_overview': {
-      const overview = getOverviewData(null);
+      const overview = {
+        ...getOverviewData(null),
+        workbooks: listWorkbooksSummary(),
+      };
       return { data: overview, structured: overview, withStructured: true };
     }
     case 'codex_app_job_detail': {
@@ -520,6 +651,22 @@ async function handleToolCall(name, args) {
       const snapshot = await cancelJob({ job_id: args?.job_id });
       return { data: snapshot, structured: snapshot, withStructured: true };
     }
+    case 'codex_app_workbook_detail': {
+      const wbId = typeof args?.workbook_id === 'string' ? args.workbook_id.trim() : '';
+      if (!wbId) {
+        throw new Error('workbook_id is required.');
+      }
+      const detail = getWorkbookDetailForApp(wbId);
+      return { data: detail, structured: detail, withStructured: true };
+    }
+    case 'codex_app_cancel_workbook': {
+      const wbId = typeof args?.workbook_id === 'string' ? args.workbook_id.trim() : '';
+      if (!wbId) {
+        throw new Error('workbook_id is required.');
+      }
+      const snapshot = await cancelWorkbook(wbId);
+      return { data: snapshot, structured: snapshot, withStructured: true };
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -547,7 +694,7 @@ async function handleMessage(msg) {
         },
         serverInfo: {
           name: 'codex-executor',
-          version: '2.1.0',
+          version: '2.2.0',
         },
       });
       return;

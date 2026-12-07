@@ -6,45 +6,51 @@
   <title>Codex 终端监控</title>
   <style>
     :root, :root[data-theme="dark"] {
-      --canvas: #0d1117;
-      --surface: #161b22;
-      --popover: #1c2128;
-      --hover: rgba(240, 246, 252, 0.06);
+      --canvas: #0f1218;
+      --surface: #161b23;
+      --popover: #1c222c;
+      --hover: rgba(235, 242, 250, 0.055);
       --selected: rgba(88, 166, 255, 0.14);
-      --hairline: rgba(240, 246, 252, 0.1);
-      --hairline-soft: rgba(240, 246, 252, 0.06);
-      --ink: #e6edf3;
-      --ink-2: #9ca3af;
-      --ink-muted: #6e7681;
+      --hairline: rgba(235, 242, 250, 0.095);
+      --hairline-soft: rgba(235, 242, 250, 0.055);
+      --ink: #e7ecf3;
+      --ink-2: #a0aab8;
+      --ink-muted: #6e7887;
       --green: #3fb950;
-      --blue: #58a6ff;
-      --red: #f85149;
+      --blue: #6aa9ff;
+      --red: #e56b6f;
       --amber: #d29922;
-      --code-bg: rgba(110, 118, 129, 0.18);
-      --block-bg: #161b22;
+      --role-impl: #38b2ac;
+      --role-rev: #d46a87;
+      --role-plan: #8ba3b5;
+      --code-bg: rgba(125, 138, 155, 0.16);
+      --block-bg: #151a22;
       --shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Cascadia Mono", monospace;
     }
 
     :root[data-theme="light"] {
-      --canvas: #ffffff;
-      --surface: #f6f8fa;
+      --canvas: #fbfcfd;
+      --surface: #f3f6f8;
       --popover: #ffffff;
-      --hover: rgba(31, 35, 40, 0.05);
-      --selected: rgba(9, 105, 218, 0.1);
-      --hairline: #d0d7de;
-      --hairline-soft: #eaeef2;
-      --ink: #1f2328;
-      --ink-2: #57606a;
-      --ink-muted: #8c959f;
+      --hover: rgba(40, 50, 60, 0.045);
+      --selected: rgba(20, 126, 136, 0.1);
+      --hairline: #dde3ea;
+      --hairline-soft: #eaeff4;
+      --ink: #222933;
+      --ink-2: #525d6b;
+      --ink-muted: #84909e;
       --green: #1a7f37;
       --blue: #0969da;
-      --red: #cf222e;
+      --red: #c2394a;
       --amber: #9a6700;
-      --code-bg: rgba(175, 184, 193, 0.2);
-      --block-bg: #f6f8fa;
-      --shadow: 0 10px 28px rgba(31, 35, 40, 0.14);
+      --role-impl: #147e88;
+      --role-rev: #a73859;
+      --role-plan: #5c7385;
+      --code-bg: rgba(120, 147, 164, 0.16);
+      --block-bg: #f3f6f8;
+      --shadow: 0 10px 28px rgba(31, 35, 40, 0.12);
     }
 
     * { box-sizing: border-box; }
@@ -119,6 +125,18 @@
       border-color: var(--hairline);
     }
 
+    .picker-tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 0 5px;
+      line-height: 16px;
+      border-radius: 4px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      color: var(--ink-2);
+      flex-shrink: 0;
+    }
     .picker-name {
       font-weight: 600;
       overflow: hidden;
@@ -129,40 +147,30 @@
     .running-count {
       font-size: 11px;
       font-weight: 600;
-      color: var(--green);
-      background: rgba(63, 185, 80, 0.14);
+      color: var(--role-impl);
+      background: rgba(56, 178, 172, 0.14);
       padding: 0 6px;
       border-radius: 999px;
       line-height: 18px;
       flex-shrink: 0;
     }
-    .chev {
-      font-size: 10px;
-      color: var(--ink-muted);
-      flex-shrink: 0;
-    }
+    .chev { font-size: 10px; color: var(--ink-muted); flex-shrink: 0; }
 
-    .ghost-btn {
-      color: var(--ink-2);
-      font-size: 11.5px;
-    }
-    .ghost-btn.active {
-      color: var(--ink);
-      font-weight: 600;
-    }
+    .ghost-btn { color: var(--ink-2); font-size: 11.5px; }
+    .ghost-btn.active { color: var(--ink); font-weight: 600; }
 
     .stop-btn {
       height: 24px;
       padding: 0 8px;
       border-radius: 5px;
-      border: 1px solid rgba(248, 81, 73, 0.4);
-      background: rgba(248, 81, 73, 0.12);
+      border: 1px solid rgba(229, 107, 111, 0.42);
+      background: rgba(229, 107, 111, 0.12);
       color: var(--red);
       font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
     }
-    .stop-btn:hover { background: rgba(248, 81, 73, 0.22); }
+    .stop-btn:hover { background: rgba(229, 107, 111, 0.22); }
 
     /* Status dots */
     .dot {
@@ -173,20 +181,20 @@
       display: inline-block;
     }
     .dot.running {
-      background: var(--green);
-      box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.22);
+      background: var(--role-impl);
+      box-shadow: 0 0 0 3px rgba(56, 178, 172, 0.22);
       animation: pulse 1.4s infinite;
     }
     .dot.completed { background: var(--green); }
     .dot.failed { background: var(--red); }
-    .dot.cancelled, .dot.interrupted { background: var(--ink-muted); }
+    .dot.cancelled, .dot.interrupted, .dot.pending, .dot.skipped { background: var(--ink-muted); }
 
     @keyframes pulse {
       0%, 100% { transform: scale(1); opacity: 1; }
       50% { transform: scale(1.25); opacity: 0.65; }
     }
 
-    /* Full-bleed Codex CLI Viewport */
+    /* Full-bleed viewport */
     .viewport {
       flex: 1;
       min-height: 0;
@@ -197,7 +205,7 @@
     .viewport-inner {
       max-width: 820px;
       margin: 0 auto;
-      padding: 18px 22px 32px;
+      padding: 18px 22px 36px;
       display: flex;
       flex-direction: column;
       gap: 14px;
@@ -212,7 +220,198 @@
     .empty-cli .cli-header-box { margin-bottom: 14px; }
     .empty-cli p { margin: 6px 0; font-size: 13px; color: var(--ink-muted); }
 
-    /* Codex CLI minimal startup box */
+    /* Editorial Workbook Header */
+    .wb-header {
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--hairline-soft);
+    }
+    .wb-title-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .wb-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+    .wb-meta {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .wb-goal {
+      margin-top: 5px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .wb-goal.clamped {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .wb-progress-track {
+      margin-top: 10px;
+      height: 2px;
+      width: 100%;
+      background: var(--hairline-soft);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .wb-progress-bar {
+      height: 100%;
+      background: linear-gradient(90deg, var(--role-impl), var(--role-rev));
+      transition: width 0.35s ease;
+    }
+
+    /* Workbook Cell Timeline */
+    .wb-timeline {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-left: 18px;
+    }
+    .wb-timeline::before {
+      content: "";
+      position: absolute;
+      left: 4px;
+      top: 10px;
+      bottom: 10px;
+      width: 1px;
+      background: var(--hairline);
+    }
+
+    .wb-cell {
+      position: relative;
+    }
+    .wb-cell-dot {
+      position: absolute;
+      left: -18px;
+      top: 9px;
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--canvas);
+      border: 2px solid var(--role-plan);
+      z-index: 1;
+    }
+    .wb-cell.role-implement .wb-cell-dot,
+    .wb-cell.role-rework .wb-cell-dot { border-color: var(--role-impl); }
+    .wb-cell.role-review .wb-cell-dot,
+    .wb-cell.role-verify .wb-cell-dot,
+    .wb-cell.role-audit .wb-cell-dot { border-color: var(--role-rev); }
+    .wb-cell.status-running .wb-cell-dot {
+      background: var(--role-impl);
+      border-color: var(--role-impl);
+      box-shadow: 0 0 0 3px rgba(56, 178, 172, 0.24);
+      animation: pulse 1.4s infinite;
+    }
+    .wb-cell.status-completed.role-review .wb-cell-dot,
+    .wb-cell.status-completed.role-verify .wb-cell-dot,
+    .wb-cell.status-completed.role-audit .wb-cell-dot { background: var(--role-rev); }
+    .wb-cell.status-completed.role-implement .wb-cell-dot,
+    .wb-cell.status-completed.role-rework .wb-cell-dot { background: var(--role-impl); }
+    .wb-cell.status-completed.role-synthesize .wb-cell-dot { background: var(--role-plan); }
+    .wb-cell.status-failed .wb-cell-dot { background: var(--red); border-color: var(--red); }
+    .wb-cell.status-skipped .wb-cell-dot,
+    .wb-cell.status-pending .wb-cell-dot { border-color: var(--ink-muted); }
+
+    /* Cell header row (both expanded & collapsed) */
+    .wb-cell-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 4px 6px;
+      margin-left: -6px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 13px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .wb-cell-head:hover { background: var(--hover); }
+    .wb-cell-head.static { cursor: default; }
+    .wb-cell-head.static:hover { background: transparent; }
+
+    .wb-cell-head-left {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      min-width: 0;
+      flex: 1;
+    }
+    .wb-cell-title {
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .wb-cell.status-pending .wb-cell-title,
+    .wb-cell.status-skipped .wb-cell-title {
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    .wb-cell-head-right {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-shrink: 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .verdict-pill {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 0 5px;
+      border-radius: 4px;
+      line-height: 16px;
+    }
+    .verdict-pill.pass {
+      color: var(--green);
+      background: rgba(63, 185, 80, 0.14);
+    }
+    .verdict-pill.rework {
+      color: var(--role-rev);
+      background: rgba(212, 106, 135, 0.16);
+    }
+
+    .wb-cell-preview {
+      padding: 1px 0 4px;
+      font-size: 12px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+    }
+
+    .wb-cell-body {
+      padding: 8px 0 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Codex CLI startup box (single-session mode) */
     .cli-header-box {
       border: 1px solid var(--hairline);
       border-radius: 6px;
@@ -305,21 +504,9 @@
     }
     .cli-bullet.ok { color: var(--green); }
     .cli-bullet.err { color: var(--red); }
-    .cli-verb {
-      color: var(--ink-muted);
-      flex-shrink: 0;
-    }
-    .cli-cmd {
-      color: var(--ink);
-      word-break: break-all;
-      flex: 1;
-      min-width: 0;
-    }
-    .cli-step-state {
-      flex-shrink: 0;
-      font-size: 11px;
-      color: var(--ink-muted);
-    }
+    .cli-verb { color: var(--ink-muted); flex-shrink: 0; }
+    .cli-cmd { color: var(--ink); word-break: break-all; flex: 1; min-width: 0; }
+    .cli-step-state { flex-shrink: 0; font-size: 11px; color: var(--ink-muted); }
     .cli-step-state.ok { color: var(--green); }
     .cli-step-state.err { color: var(--red); }
     .cli-step-state.run { color: var(--amber); }
@@ -358,6 +545,7 @@
       font-size: 12.5px;
       font-style: italic;
       line-height: 1.55;
+      cursor: pointer;
     }
     .cli-think-text.clamped {
       display: -webkit-box;
@@ -366,27 +554,20 @@
       overflow: hidden;
     }
 
-    /* Clean cardless Codex assistant message */
     .cli-msg {
       display: flex;
       align-items: baseline;
       gap: 8px;
-      padding: 6px 0;
+      padding: 5px 0;
     }
-    .cli-msg > .cli-bullet {
-      color: var(--ink);
-      line-height: 1.72;
-    }
-    .cli-msg-body {
-      flex: 1;
-      min-width: 0;
-    }
+    .cli-msg > .cli-bullet { color: var(--ink); line-height: 1.72; }
+    .cli-msg-body { flex: 1; min-width: 0; }
 
     .cli-err {
       margin: 4px 0;
       padding: 8px 12px;
       border-left: 2px solid var(--red);
-      background: rgba(248, 81, 73, 0.08);
+      background: rgba(229, 107, 111, 0.08);
       color: var(--red);
       font-family: var(--mono);
       font-size: 12px;
@@ -401,10 +582,10 @@
       color: var(--ink-2);
       font-family: var(--mono);
       font-size: 12px;
-      padding: 6px 0;
+      padding: 4px 0;
     }
 
-    /* Publication-clean Markdown prose inside .cli-msg */
+    /* Clean Markdown prose */
     .md-prose {
       font-size: 13.5px;
       line-height: 1.72;
@@ -423,10 +604,7 @@
     .md-prose h2 { font-size: 14.5px; }
     .md-prose h3, .md-prose h4 { font-size: 13.5px; }
     .md-prose p { margin: 0 0 10px; }
-    .md-prose ul, .md-prose ol {
-      margin: 4px 0 10px;
-      padding-left: 20px;
-    }
+    .md-prose ul, .md-prose ol { margin: 4px 0 10px; padding-left: 20px; }
     .md-prose li { margin: 3px 0; }
     .md-prose blockquote {
       margin: 8px 0;
@@ -479,22 +657,14 @@
       border: 1px solid var(--hairline);
       border-radius: 6px;
     }
-    .md-prose table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 12.5px;
-    }
+    .md-prose table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     .md-prose th, .md-prose td {
       padding: 6px 10px;
       border-bottom: 1px solid var(--hairline-soft);
       text-align: left;
     }
     .md-prose tr:last-child td { border-bottom: none; }
-    .md-prose th {
-      font-weight: 600;
-      color: var(--ink-2);
-      background: var(--surface);
-    }
+    .md-prose th { font-weight: 600; color: var(--ink-2); background: var(--surface); }
 
     .file-link {
       background: none;
@@ -504,19 +674,36 @@
       font-size: 0.92em;
       color: var(--blue);
       text-decoration: underline;
-      text-decoration-color: rgba(88, 166, 255, 0.4);
+      text-decoration-color: rgba(106, 169, 255, 0.4);
       text-underline-offset: 2px;
       cursor: pointer;
     }
     .file-link:hover { text-decoration-color: var(--blue); }
-
-    .ext-link {
-      color: var(--blue);
-      text-decoration: underline;
-      text-underline-offset: 2px;
-    }
+    .ext-link { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; }
 
     /* Raw CLI view */
+    .raw-step-bar {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .raw-step-pill {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 5px;
+      border: 1px solid var(--hairline);
+      background: var(--surface);
+      color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .raw-step-pill.active {
+      color: var(--ink);
+      border-color: var(--role-impl);
+      background: rgba(56, 178, 172, 0.14);
+    }
     .raw-pre {
       margin: 0;
       padding: 14px 16px;
@@ -555,12 +742,7 @@
       white-space: nowrap;
       min-width: 0;
     }
-    .footer-actions {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-shrink: 0;
-    }
+    .footer-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
     .footer-btn {
       background: none;
       border: none;
@@ -573,11 +755,7 @@
     .footer-btn:hover { color: var(--ink); text-decoration: underline; }
 
     /* Floating Popovers */
-    .popover-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 30;
-    }
+    .popover-backdrop { position: fixed; inset: 0; z-index: 30; }
     .popover {
       position: fixed;
       top: 42px;
@@ -592,7 +770,7 @@
     }
     .session-popover {
       left: 12px;
-      width: min(380px, calc(100vw - 24px));
+      width: min(390px, calc(100vw - 24px));
       max-height: 70vh;
     }
     .model-popover {
@@ -620,7 +798,7 @@
       font-size: 12px;
       outline: none;
     }
-    .pop-input:focus { border-color: var(--blue); }
+    .pop-input:focus { border-color: var(--role-impl); }
 
     .pop-list {
       overflow-y: auto;
@@ -629,14 +807,13 @@
       flex-direction: column;
       gap: 8px;
     }
-    .pop-group-label {
+    .pop-section-label {
       padding: 2px 8px;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
       color: var(--ink-muted);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
     }
     .pop-item {
       width: 100%;
@@ -670,16 +847,8 @@
       color: var(--ink-muted);
     }
 
-    .pop-field {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .pop-field label {
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--ink-2);
-    }
+    .pop-field { display: flex; flex-direction: column; gap: 4px; }
+    .pop-field label { font-size: 11px; font-weight: 600; color: var(--ink-2); }
     .pop-select {
       height: 28px;
       border-radius: 5px;
@@ -690,10 +859,7 @@
       padding: 0 8px;
       outline: none;
     }
-    .pop-actions {
-      display: flex;
-      gap: 6px;
-    }
+    .pop-actions { display: flex; gap: 6px; }
     .pop-btn {
       flex: 1;
       height: 27px;
@@ -705,11 +871,7 @@
       font-weight: 600;
       cursor: pointer;
     }
-    .pop-btn.primary {
-      background: var(--blue);
-      border-color: var(--blue);
-      color: #ffffff;
-    }
+    .pop-btn.primary { background: var(--role-impl); border-color: var(--role-impl); color: #ffffff; }
     .pop-presets {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -727,15 +889,8 @@
       text-align: left;
       cursor: pointer;
     }
-    .preset-btn:hover {
-      border-color: var(--blue);
-      color: var(--ink);
-    }
-    .preset-btn strong {
-      display: block;
-      color: var(--ink);
-      font-size: 11.5px;
-    }
+    .preset-btn:hover { border-color: var(--role-impl); color: var(--ink); }
+    .preset-btn strong { display: block; color: var(--ink); font-size: 11.5px; }
 
     .toast {
       position: fixed;
@@ -761,8 +916,9 @@
   <div class="app">
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="picker-btn" id="session-picker-btn" aria-expanded="false" title="切换 Codex 会话与任务">
+        <button type="button" class="picker-btn" id="session-picker-btn" aria-expanded="false" title="切换 Workbook 协作流或单个任务">
           <span class="dot interrupted" id="top-dot"></span>
+          <span class="picker-tag hidden" id="top-tag"></span>
           <span class="picker-name" id="top-task-name">Codex 终端监控</span>
           <span class="running-count hidden" id="top-running-badge"></span>
           <span class="chev">▾</span>
@@ -778,10 +934,10 @@
     <main class="viewport" id="viewport">
       <div class="empty-cli" id="viewport-empty">
         <div class="cli-header-box">
-          <div class="cli-header-line1"><span>&gt;_ OpenAI Codex</span><span id="empty-ver"></span></div>
-          <div class="cli-header-line2">等待从 Antigravity 派发 Codex 任务...</div>
+          <div class="cli-header-line1"><span>&gt;_ OpenAI Codex Workbook</span><span id="empty-ver"></span></div>
+          <div class="cli-header-line2">等待从 Antigravity 发起 Workbook 自动接力或 Codex 任务...</div>
         </div>
-        <p>当 Antigravity 调用 <code>codex_run</code> 时，终端输出会在此处自动实时呈现。</p>
+        <p>当 Antigravity 调用 <code>codex_workbook</code> 或 <code>codex_run</code> 时，执行流与审查返工将在此自动呈献。</p>
       </div>
       <div class="viewport-inner hidden" id="viewport-inner"></div>
     </main>
@@ -796,9 +952,9 @@
 
     <div class="popover-backdrop hidden" id="popover-backdrop"></div>
 
-    <div class="popover session-popover hidden" id="session-popover" role="dialog" aria-label="选择任务会话">
+    <div class="popover session-popover hidden" id="session-popover" role="dialog" aria-label="选择 Workbook 或任务">
       <div class="pop-head">
-        <input class="pop-input" id="session-search" type="search" placeholder="搜索任务组、任务名或模型..." />
+        <input class="pop-input" id="session-search" type="search" placeholder="搜索 Workbook、任务组或模型..." />
       </div>
       <div class="pop-list" id="session-list"></div>
     </div>

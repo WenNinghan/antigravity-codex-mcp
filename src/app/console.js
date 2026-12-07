@@ -5,16 +5,22 @@ const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).
 
 const state = {
   overview: null,
+  knownWorkbookIds: new Set(),
   knownJobIds: new Set(),
-  selectedJobId: null,
-  selectedDetail: null,
-  viewMode: 'cli', // 'cli' | 'raw'
-  openPopover: null, // null | 'sessions' | 'models'
-  search: '',
-  routingDirty: false,
+  selectedEntry: null, // { kind: 'workbook' | 'group' | 'job', id: string }
+  selectedWorkbookDetail: null,
+  groupJobDetails: new Map(), // job_id -> detail
+  selectedJobDetail: null,
+  cellOverrides: new Map(), // `${entryKey}:${cellId}` -> boolean (expanded?)
+  goalExpanded: false,
   promptExpanded: false,
   expandedOutputs: new Set(),
   expandedThinks: new Set(),
+  viewMode: 'cli', // 'cli' | 'raw'
+  rawStepId: null,
+  openPopover: null, // null | 'sessions' | 'models'
+  search: '',
+  routingDirty: false,
   refreshInFlight: false,
   pendingScrollToBottom: false,
 };
@@ -98,13 +104,9 @@ function renderInline(rawText) {
   };
 
   let src = String(rawText ?? '');
-
-  // 1. Inline code spans `...`
   src = src.replace(/`([^`\n]+)`/g, (_, code) =>
     pushToken(`<code class="inline-code">${escapeHtml(code)}</code>`)
   );
-
-  // 2. Markdown links [label](href)
   src = src.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
     const safeLabel = escapeHtml(label);
     if (/^https?:\/\//i.test(href)) {
@@ -121,15 +123,11 @@ function renderInline(rawText) {
     return pushToken(`<code class="inline-code">${safeLabel}</code>`);
   });
 
-  // 3. Escape remaining text
   let escaped = escapeHtml(src);
-
-  // 4. Bold, italic, strikethrough
   escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   escaped = escaped.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
   escaped = escaped.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
 
-  // 5. Restore inline code and link tokens
   return escaped.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || '');
 }
 
@@ -167,9 +165,7 @@ function renderMarkdown(mdText) {
   let i = 0;
 
   while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
+    const trimmed = lines[i].trim();
     if (!trimmed) {
       i++;
       continue;
@@ -321,32 +317,69 @@ function getAllFlatJobs(ov) {
   return flat;
 }
 
-function findSummaryById(ov, jobId) {
-  for (const g of ov?.groups || []) {
-    for (const j of g.jobs || []) {
-      if (j.job_id === jobId) return j;
-    }
-  }
-  return null;
+function inferRoleFromName(name) {
+  const s = String(name || '').toLowerCase();
+  if (/(review|审查|审校|检查|verify|验收)/.test(s)) return 'review';
+  if (/(audit|审计|安全|覆盖)/.test(s)) return 'audit';
+  if (/(rework|返工|修复)/.test(s)) return 'rework';
+  if (/(synth|汇总|总结)/.test(s)) return 'synthesize';
+  return 'implement';
+}
+
+function selectEntry(kind, id, { scroll = true } = {}) {
+  state.selectedEntry = { kind, id };
+  state.goalExpanded = false;
+  state.promptExpanded = false;
+  state.rawStepId = null;
+  state.pendingScrollToBottom = scroll;
 }
 
 function applyOverviewPayload(ov) {
   if (!ov || typeof ov !== 'object' || !Array.isArray(ov.groups)) return;
   state.overview = ov;
 
-  const flat = getAllFlatJobs(ov);
-  const newRunning = flat.find((j) => j.status === 'running' && !state.knownJobIds.has(j.job_id));
-  for (const j of flat) state.knownJobIds.add(j.job_id);
+  const workbooks = Array.isArray(ov.workbooks) ? ov.workbooks : [];
+  const wbOwnedGroups = new Set(workbooks.map((w) => w.group).filter(Boolean));
+  const flatJobs = getAllFlatJobs(ov);
 
-  if (!state.selectedJobId && flat.length > 0) {
-    const runningFirst = flat.find((j) => j.status === 'running');
-    state.selectedJobId = (runningFirst || flat[0]).job_id;
-    state.pendingScrollToBottom = Boolean(runningFirst);
-  } else if (newRunning && newRunning.job_id !== state.selectedJobId) {
-    // Automatically follow a newly spawned Codex job so output streams live without clicking
-    state.selectedJobId = newRunning.job_id;
-    state.promptExpanded = false;
-    state.pendingScrollToBottom = true;
+  const newRunningWb = workbooks.find(
+    (w) => w.status === 'running' && !state.knownWorkbookIds.has(w.workbook_id)
+  );
+  const newRunningStandaloneJob = flatJobs.find(
+    (j) =>
+      j.status === 'running' &&
+      !state.knownJobIds.has(j.job_id) &&
+      !wbOwnedGroups.has(j.group)
+  );
+
+  for (const w of workbooks) state.knownWorkbookIds.add(w.workbook_id);
+  for (const j of flatJobs) state.knownJobIds.add(j.job_id);
+
+  if (!state.selectedEntry) {
+    const runningWb = workbooks.find((w) => w.status === 'running');
+    const runningJob = flatJobs.find((j) => j.status === 'running');
+    if (runningWb) {
+      selectEntry('workbook', runningWb.workbook_id, { scroll: true });
+    } else if (runningJob) {
+      const grp = ov.groups.find((g) => g.group === runningJob.group);
+      if (grp && grp.jobs.length > 1) selectEntry('group', grp.group, { scroll: true });
+      else selectEntry('job', runningJob.job_id, { scroll: true });
+    } else if (workbooks.length > 0) {
+      selectEntry('workbook', workbooks[0].workbook_id, { scroll: false });
+    } else if (flatJobs.length > 0) {
+      const grp = ov.groups.find((g) => g.group === flatJobs[0].group);
+      if (grp && grp.jobs.length > 1) selectEntry('group', grp.group, { scroll: false });
+      else selectEntry('job', flatJobs[0].job_id, { scroll: false });
+    }
+  } else if (newRunningWb) {
+    selectEntry('workbook', newRunningWb.workbook_id, { scroll: true });
+  } else if (newRunningStandaloneJob) {
+    const grp = ov.groups.find((g) => g.group === newRunningStandaloneJob.group);
+    if (grp && grp.jobs.length > 1) {
+      selectEntry('group', grp.group, { scroll: true });
+    } else {
+      selectEntry('job', newRunningStandaloneJob.job_id, { scroll: true });
+    }
   }
 
   renderTopBar();
@@ -354,30 +387,70 @@ function applyOverviewPayload(ov) {
   renderModelPopover();
 }
 
+function getEntryKey() {
+  if (!state.selectedEntry) return 'none';
+  return `${state.selectedEntry.kind}:${state.selectedEntry.id}`;
+}
+
+function resolveCurrentSummary() {
+  const ov = state.overview;
+  const sel = state.selectedEntry;
+  if (!sel || !ov) return null;
+
+  if (sel.kind === 'workbook') {
+    const wb =
+      state.selectedWorkbookDetail?.workbook_id === sel.id
+        ? state.selectedWorkbookDetail
+        : (ov.workbooks || []).find((w) => w.workbook_id === sel.id);
+    if (!wb) return null;
+    return { kind: 'workbook', title: wb.title, status: wb.status, tag: 'WB' };
+  }
+
+  if (sel.kind === 'group') {
+    const grp = (ov.groups || []).find((g) => g.group === sel.id);
+    if (!grp) return null;
+    const c = grp.counts || {};
+    const status = c.running > 0 ? 'running' : c.failed > 0 ? 'failed' : c.completed > 0 ? 'completed' : 'interrupted';
+    return { kind: 'group', title: grp.group, status, tag: `${(grp.jobs || []).length}步` };
+  }
+
+  const job =
+    state.selectedJobDetail?.job_id === sel.id
+      ? state.selectedJobDetail
+      : getAllFlatJobs(ov).find((j) => j.job_id === sel.id);
+  if (!job) return null;
+  return { kind: 'job', title: job.task_name || job.job_id, status: job.status, tag: '' };
+}
+
 function renderTopBar() {
   const ov = state.overview;
-  const d = state.selectedDetail;
-  const summary = d || (ov ? findSummaryById(ov, state.selectedJobId) : null);
+  const cur = resolveCurrentSummary();
 
   const dotEl = document.getElementById('top-dot');
+  const tagEl = document.getElementById('top-tag');
   const nameEl = document.getElementById('top-task-name');
   const badgeEl = document.getElementById('top-running-badge');
   const stopBtn = document.getElementById('stop-job-btn');
   const modelBtn = document.getElementById('model-picker-btn');
   const rawBtn = document.getElementById('raw-toggle-btn');
 
-  if (summary) {
-    if (dotEl) dotEl.className = `dot ${summary.status || 'interrupted'}`;
-    if (nameEl) nameEl.textContent = summary.task_name || summary.job_id;
+  if (cur) {
+    if (dotEl) dotEl.className = `dot ${cur.status || 'interrupted'}`;
+    if (nameEl) nameEl.textContent = cur.title;
+    if (tagEl) {
+      tagEl.textContent = cur.tag;
+      tagEl.classList.toggle('hidden', !cur.tag);
+    }
   } else {
     if (dotEl) dotEl.className = 'dot interrupted';
+    if (tagEl) tagEl.classList.add('hidden');
     if (nameEl) nameEl.textContent = 'Codex 终端监控';
   }
 
-  const runningCount = ov?.totals?.running ?? 0;
+  const runningJobs = ov?.totals?.running ?? 0;
   if (badgeEl) {
-    if (runningCount > 0) {
-      badgeEl.textContent = `${runningCount} 运行中`;
+    if (runningJobs > 0) {
+      badgeEl.textContent = `${runningJobs} 运行中`;
       badgeEl.classList.remove('hidden');
     } else {
       badgeEl.classList.add('hidden');
@@ -385,7 +458,8 @@ function renderTopBar() {
   }
 
   if (stopBtn) {
-    stopBtn.classList.toggle('hidden', summary?.status !== 'running');
+    const canStop = cur && cur.status === 'running' && (cur.kind === 'workbook' || cur.kind === 'job');
+    stopBtn.classList.toggle('hidden', !canStop);
   }
 
   if (modelBtn && ov) {
@@ -407,42 +481,78 @@ function renderSessionList() {
   if (!listEl || !ov) return;
 
   const q = state.search.trim().toLowerCase();
-  const groups = ov.groups || [];
-  if (groups.length === 0) {
-    listEl.innerHTML = '<div style="padding:16px;text-align:center;color:var(--ink-muted);font-size:12px;">暂无历史或运行中的任务</div>';
-    return;
-  }
+  const workbooks = Array.isArray(ov.workbooks) ? ov.workbooks : [];
+  const wbOwnedGroups = new Set(workbooks.map((w) => w.group).filter(Boolean));
+  const groups = (ov.groups || []).filter((g) => !wbOwnedGroups.has(g.group));
 
-  const parts = [];
-  for (const g of groups) {
-    const jobs = [...(g.jobs || [])].sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
-    const filtered = jobs.filter((j) => {
-      if (!q) return true;
-      const hay = `${g.group} ${j.task_name} ${j.model || ''}`.toLowerCase();
-      return hay.includes(q);
-    });
-    if (filtered.length === 0) continue;
+  const sections = [];
 
-    const itemsHtml = filtered
-      .map((j) => {
-        const activeCls = j.job_id === state.selectedJobId ? 'active' : '';
-        const timeStr = j.status === 'running' ? formatRelTime(j.started_at_ms) : `${j.elapsed_sec ?? 0}s`;
-        const meta = [j.model || '', timeStr].filter(Boolean).join(' · ');
+  if (workbooks.length > 0) {
+    const wbItems = workbooks
+      .filter((w) => !q || `${w.title} ${w.mode} ${w.cwd || ''}`.toLowerCase().includes(q))
+      .map((w) => {
+        const active =
+          state.selectedEntry?.kind === 'workbook' && state.selectedEntry.id === w.workbook_id
+            ? 'active'
+            : '';
+        const meta = `${w.counts?.completed ?? 0}/${w.counts?.total ?? 0} · ${
+          w.status === 'running' ? formatRelTime(w.started_at_ms) : `${w.elapsed_sec ?? 0}s`
+        }`;
         return `
-          <button type="button" class="pop-item ${activeCls}" data-job-id="${escapeHtml(j.job_id)}">
-            <span class="dot ${escapeHtml(j.status)}"></span>
-            <span class="pop-item-name">${escapeHtml(j.task_name || j.job_id)}</span>
+          <button type="button" class="pop-item ${active}" data-entry-kind="workbook" data-entry-id="${escapeHtml(w.workbook_id)}">
+            <span class="dot ${escapeHtml(w.status)}"></span>
+            <span class="pop-item-name">${escapeHtml(w.title)}</span>
             <span class="pop-item-meta">${escapeHtml(meta)}</span>
           </button>`;
       })
       .join('');
-
-    parts.push(`<div><div class="pop-group-label">${escapeHtml(g.group)}</div>${itemsHtml}</div>`);
+    if (wbItems) {
+      sections.push(`<div><div class="pop-section-label">自主协作 Workbook</div>${wbItems}</div>`);
+    }
   }
 
-  listEl.innerHTML = parts.length
-    ? parts.join('')
-    : '<div style="padding:16px;text-align:center;color:var(--ink-muted);font-size:12px;">无匹配任务</div>';
+  for (const g of groups) {
+    const jobs = [...(g.jobs || [])].sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
+    const groupMatch = !q || g.group.toLowerCase().includes(q);
+    const matchedJobs = jobs.filter((j) =>
+      !q || `${g.group} ${j.task_name} ${j.model || ''}`.toLowerCase().includes(q)
+    );
+    if (!groupMatch && matchedJobs.length === 0) continue;
+
+    const list = [];
+    if (jobs.length > 1) {
+      const grpActive =
+        state.selectedEntry?.kind === 'group' && state.selectedEntry.id === g.group ? 'active' : '';
+      const gStatus = g.counts?.running > 0 ? 'running' : g.counts?.failed > 0 ? 'failed' : 'completed';
+      list.push(`
+        <button type="button" class="pop-item ${grpActive}" data-entry-kind="group" data-entry-id="${escapeHtml(g.group)}">
+          <span class="dot ${gStatus}"></span>
+          <span class="pop-item-name">整组串联视图 (${jobs.length} 步)</span>
+          <span class="pop-item-meta">${escapeHtml(formatRelTime(g.latest_activity_ms))}</span>
+        </button>`);
+    }
+
+    for (const j of matchedJobs) {
+      const active =
+        state.selectedEntry?.kind === 'job' && state.selectedEntry.id === j.job_id ? 'active' : '';
+      const timeStr = j.status === 'running' ? formatRelTime(j.started_at_ms) : `${j.elapsed_sec ?? 0}s`;
+      const meta = [j.model || '', timeStr].filter(Boolean).join(' · ');
+      list.push(`
+        <button type="button" class="pop-item ${active}" data-entry-kind="job" data-entry-id="${escapeHtml(j.job_id)}">
+          <span class="dot ${escapeHtml(j.status)}"></span>
+          <span class="pop-item-name">${escapeHtml(j.task_name || j.job_id)}</span>
+          <span class="pop-item-meta">${escapeHtml(meta)}</span>
+        </button>`);
+    }
+
+    if (list.length > 0) {
+      sections.push(`<div><div class="pop-section-label">${escapeHtml(g.group)}</div>${list.join('')}</div>`);
+    }
+  }
+
+  listEl.innerHTML = sections.length
+    ? sections.join('')
+    : '<div style="padding:16px;text-align:center;color:var(--ink-muted);font-size:12px;">暂无匹配的 Workbook 或任务</div>';
 }
 
 function renderModelPopover() {
@@ -596,7 +706,7 @@ function renderCliItem(item, jobId, idx) {
     const txt = String(item.text || '').trim();
     if (!txt) return '';
     return `
-      <div class="cli-think" data-expand-think="${escapeHtml(key)}" title="点击切换完整思考摘要" style="cursor:pointer;">
+      <div class="cli-think" data-expand-think="${escapeHtml(key)}" title="点击切换完整思考摘要">
         <span class="cli-bullet">◦</span>
         <div class="cli-think-text ${isExpanded ? '' : 'clamped'}">${escapeHtml(txt)}</div>
       </div>`;
@@ -618,6 +728,7 @@ function renderCliItem(item, jobId, idx) {
 }
 
 function buildRawText(d) {
+  if (!d) return '';
   if (Array.isArray(d.terminal_lines) && d.terminal_lines.length > 0) {
     return d.terminal_lines
       .map((l) => `${l.ts ? `[${l.ts}] ` : ''}${l.text || ''}`)
@@ -628,6 +739,226 @@ function buildRawText(d) {
   for (const ev of d.recent_events || []) lines.push(ev);
   if (d.last_message) lines.push('', d.last_message);
   return lines.join('\n');
+}
+
+function renderJobStreamBody(detail, { includePrompt = false } = {}) {
+  if (!detail) {
+    return '<div style="color:var(--ink-muted);font-size:12.5px;">正在加载输出流...</div>';
+  }
+
+  let promptHtml = '';
+  if (includePrompt && detail.prompt) {
+    const longPrompt = detail.prompt.length > 260 || detail.prompt.split('\n').length > 4;
+    promptHtml = `
+      <div class="cli-prompt">
+        <div class="cli-prompt-text ${longPrompt && !state.promptExpanded ? 'clamped' : ''}"><span class="cli-prompt-prefix">&gt;</span>${escapeHtml(detail.prompt)}</div>
+        ${longPrompt ? `<button type="button" class="inline-link-btn" id="toggle-prompt-btn">${state.promptExpanded ? '收起指令' : '展开全部指令'}</button>` : ''}
+      </div>`;
+  }
+
+  const items = getTranscriptItems(detail);
+  const blocks = items.map((it, idx) => renderCliItem(it, detail.job_id, idx)).filter(Boolean).join('');
+  const workingLine =
+    detail.status === 'running'
+      ? `<div class="cli-working-line"><span class="dot running"></span><span>Working (${escapeHtml(detail.elapsed_sec ?? 0)}s)...</span></div>`
+      : '';
+
+  return `
+    ${promptHtml}
+    <div class="cli-stream">
+      ${blocks || (detail.status !== 'running' ? '<div style="color:var(--ink-muted);font-size:12.5px;">（无输出内容）</div>' : '')}
+      ${workingLine}
+    </div>`;
+}
+
+function computeDefaultExpandedSet(cells) {
+  const runningIds = cells.filter((c) => c.status === 'running').map((c) => c.id);
+  if (runningIds.length > 0) {
+    return new Set(runningIds);
+  }
+  const latestActive = [...cells]
+    .reverse()
+    .find((c) => c.status === 'completed' || c.status === 'failed');
+  return new Set(latestActive ? [latestActive.id] : []);
+}
+
+function renderWorkbookTimeline(wbView) {
+  const entryKey = getEntryKey();
+  const cells = wbView.cells || [];
+  const defaultExpanded = computeDefaultExpandedSet(cells);
+
+  const total = cells.length || 1;
+  const finished = cells.filter((c) =>
+    c.status === 'completed' || c.status === 'skipped' || c.status === 'failed' || c.status === 'cancelled'
+  ).length;
+  const pct = Math.min(100, Math.round((finished / total) * 100));
+
+  const longGoal = wbView.goal && (wbView.goal.length > 180 || wbView.goal.split('\n').length > 2);
+  const metaParts = [
+    wbView.modeLabel,
+    `${finished}/${total} 步`,
+    wbView.status === 'running' ? `${wbView.elapsed_sec ?? 0}s` : `共 ${wbView.elapsed_sec ?? 0}s`,
+    wbView.summary || '',
+  ].filter(Boolean);
+
+  const headerHtml = `
+    <div class="wb-header">
+      <div class="wb-title-row">
+        <h1 class="wb-title">${escapeHtml(wbView.title)}</h1>
+        <span class="wb-meta">${escapeHtml(metaParts.join(' · '))}</span>
+      </div>
+      ${
+        wbView.goal
+          ? `<div class="wb-goal ${longGoal && !state.goalExpanded ? 'clamped' : ''}">${escapeHtml(wbView.goal)}</div>`
+          : ''
+      }
+      ${
+        longGoal
+          ? `<button type="button" class="inline-link-btn" id="toggle-goal-btn">${state.goalExpanded ? '收起目标' : '展开完整目标'}</button>`
+          : ''
+      }
+      ${
+        wbView.status === 'running'
+          ? `<div class="wb-progress-track"><div class="wb-progress-bar" style="width:${Math.max(8, pct)}%"></div></div>`
+          : ''
+      }
+    </div>`;
+
+  const cellsHtml = cells
+    .map((cell) => {
+      const canExpand = Boolean(cell.job_detail || cell.status === 'running' || cell.status === 'completed' || cell.status === 'failed');
+      const overrideKey = `${entryKey}:${cell.id}`;
+      const isExpanded = canExpand
+        ? state.cellOverrides.has(overrideKey)
+          ? state.cellOverrides.get(overrideKey)
+          : defaultExpanded.has(cell.id)
+        : false;
+
+      const roleCls = `role-${escapeHtml(cell.role || 'implement')}`;
+      const statusCls = `status-${escapeHtml(cell.status || 'pending')}`;
+
+      const statusGlyph =
+        cell.status === 'completed'
+          ? '✓'
+          : cell.status === 'running'
+            ? '●'
+            : cell.status === 'failed'
+              ? '✗'
+              : cell.status === 'skipped'
+                ? '—'
+                : '○';
+
+      const verdictHtml = cell.verdict
+        ? `<span class="verdict-pill ${cell.verdict === 'PASS' ? 'pass' : 'rework'}">${escapeHtml(cell.verdict)}</span>`
+        : '';
+
+      const metaRight = [
+        cell.model || '',
+        cell.status === 'completed' || cell.status === 'failed' ? `${cell.elapsed_sec ?? 0}s` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const headBtn = `
+        <button type="button" class="wb-cell-head ${canExpand ? '' : 'static'}" ${canExpand ? `data-toggle-cell="${escapeHtml(cell.id)}"` : ''}>
+          <span class="wb-cell-head-left">
+            <span class="mono" style="color:var(--ink-muted);font-size:11.5px;">${statusGlyph}</span>
+            <span class="wb-cell-title">${escapeHtml(cell.title)}</span>
+            ${verdictHtml}
+          </span>
+          <span class="wb-cell-head-right">
+            <span>${escapeHtml(metaRight)}</span>
+            ${canExpand ? `<span>${isExpanded ? '▾' : '▸'}</span>` : ''}
+          </span>
+        </button>`;
+
+      let contentHtml = '';
+      if (cell.status === 'pending' || cell.status === 'skipped') {
+        const note = cell.skip_reason || (cell.status === 'pending' ? '等待前置步骤完成后自动接力' : '已跳过');
+        contentHtml = `<div class="wb-cell-preview" style="cursor:default;">${escapeHtml(note)}</div>`;
+      } else if (!isExpanded) {
+        const snippet = cell.preview || (cell.error ? `Error: ${cell.error}` : '点击展开查看执行细节');
+        contentHtml = `<div class="wb-cell-preview" data-toggle-cell="${escapeHtml(cell.id)}">${escapeHtml(snippet)}</div>`;
+      } else {
+        const jobDetail = cell.job_detail;
+        contentHtml = `<div class="wb-cell-body">${renderJobStreamBody(jobDetail, { includePrompt: false })}</div>`;
+      }
+
+      return `
+        <section class="wb-cell ${roleCls} ${statusCls}">
+          <span class="wb-cell-dot"></span>
+          ${headBtn}
+          ${contentHtml}
+        </section>`;
+    })
+    .join('');
+
+  return `${headerHtml}<div class="wb-timeline">${cellsHtml}</div>`;
+}
+
+function buildActiveWorkbookView() {
+  const sel = state.selectedEntry;
+  const ov = state.overview;
+  if (!sel || !ov) return null;
+
+  if (sel.kind === 'workbook') {
+    const wb = state.selectedWorkbookDetail;
+    if (!wb || wb.workbook_id !== sel.id) return null;
+    const modeLabel =
+      wb.mode === 'implement_review_loop'
+        ? '实现→对抗审查→返工闭环'
+        : wb.mode === 'dual_audit'
+          ? '双线并发审计→汇总'
+          : '自定义协作流';
+    return {
+      kind: 'workbook',
+      title: wb.title,
+      goal: wb.goal,
+      status: wb.status,
+      elapsed_sec: wb.elapsed_sec,
+      summary: wb.summary,
+      modeLabel,
+      cells: wb.steps || [],
+    };
+  }
+
+  if (sel.kind === 'group') {
+    const grp = (ov.groups || []).find((g) => g.group === sel.id);
+    if (!grp) return null;
+    const jobsAsc = [...(grp.jobs || [])].sort((a, b) => (a.started_at_ms ?? 0) - (b.started_at_ms ?? 0));
+    const c = grp.counts || {};
+    const status = c.running > 0 ? 'running' : c.failed > 0 ? 'failed' : 'completed';
+    const cells = jobsAsc.map((j) => {
+      const detail = state.groupJobDetails.get(j.job_id) || null;
+      return {
+        id: j.job_id,
+        title: j.task_name || j.job_id,
+        role: inferRoleFromName(j.task_name),
+        status: j.status,
+        model: j.model,
+        elapsed_sec: j.elapsed_sec,
+        verdict: null,
+        preview: j.last_message_preview || j.latest_event || '',
+        error: j.error,
+        job_detail: detail,
+      };
+    });
+    const totalElapsed = Number(
+      jobsAsc.reduce((acc, x) => Math.max(acc, Number(x.elapsed_sec || 0)), 0).toFixed(1)
+    );
+    return {
+      kind: 'group',
+      title: grp.group,
+      goal: `${jobsAsc.length} 个并发 / 接力子任务`,
+      status,
+      elapsed_sec: totalElapsed,
+      summary: null,
+      modeLabel: '任务组时间线',
+      cells,
+    };
+  }
+
+  return null;
 }
 
 function renderViewport() {
@@ -643,8 +974,8 @@ function renderViewport() {
     emptyVerEl.textContent = state.overview.codex.version;
   }
 
-  const d = state.selectedDetail;
-  if (!d) {
+  const sel = state.selectedEntry;
+  if (!sel) {
     emptyEl?.classList.remove('hidden');
     innerEl?.classList.add('hidden');
     if (footerStatusEl) footerStatusEl.textContent = state.overview?.codex?.version || '就绪';
@@ -654,80 +985,116 @@ function renderViewport() {
   }
 
   const wasNearBottom = vp ? vp.scrollHeight - vp.scrollTop - vp.clientHeight < 90 : false;
-
   emptyEl?.classList.add('hidden');
   innerEl?.classList.remove('hidden');
 
-  if (state.viewMode === 'raw') {
-    const raw = buildRawText(d) || '等待 CLI 输出流...';
-    innerEl.innerHTML = `<pre class="raw-pre">${escapeHtml(raw)}</pre>`;
-  } else {
-    const codexVer = state.overview?.codex?.version || '';
-    const modelLine = [d.model || 'default', d.reasoning_effort || '', d.target_cwd || '']
-      .filter(Boolean)
-      .join(' · ');
+  let activeStatus = 'completed';
+  let activeSessionId = null;
+  let activeOutputText = '';
+  let footerText = '';
 
-    const headerBox = `
-      <div class="cli-header-box">
-        <div class="cli-header-line1"><span>&gt;_ OpenAI Codex</span><span>${escapeHtml(codexVer)}</span></div>
-        <div class="cli-header-line2" title="${escapeHtml(modelLine)}">${escapeHtml(modelLine)}</div>
-      </div>`;
-
-    let promptHtml = '';
-    if (d.prompt) {
-      const longPrompt = d.prompt.length > 260 || d.prompt.split('\n').length > 4;
-      promptHtml = `
-        <div class="cli-prompt">
-          <div class="cli-prompt-text ${longPrompt && !state.promptExpanded ? 'clamped' : ''}"><span class="cli-prompt-prefix">&gt;</span>${escapeHtml(d.prompt)}</div>
-          ${longPrompt ? `<button type="button" class="inline-link-btn" id="toggle-prompt-btn">${state.promptExpanded ? '收起指令' : '展开全部指令'}</button>` : ''}
-        </div>`;
+  if (sel.kind === 'workbook' || sel.kind === 'group') {
+    const wbView = buildActiveWorkbookView();
+    if (!wbView) {
+      innerEl.innerHTML = '<div style="color:var(--ink-muted);padding:20px 0;">正在加载协作 Workbook...</div>';
+      return;
     }
 
-    const items = getTranscriptItems(d);
-    const streamBlocks = items.map((it, idx) => renderCliItem(it, d.job_id, idx)).filter(Boolean).join('');
-    const workingLine =
-      d.status === 'running'
-        ? `<div class="cli-working-line"><span class="dot running"></span><span>Working (${escapeHtml(d.elapsed_sec ?? 0)}s)...</span></div>`
-        : '';
+    activeStatus = wbView.status;
+    const cellsWithJob = wbView.cells.filter((c) => c.job_detail);
 
-    innerEl.innerHTML = `
-      ${headerBox}
-      ${promptHtml}
-      <div class="cli-stream">
-        ${streamBlocks || (d.status !== 'running' ? '<div style="color:var(--ink-muted);font-size:12.5px;">（无输出内容）</div>' : '')}
-        ${workingLine}
-      </div>`;
-  }
-
-  // Footer summary
-  if (footerStatusEl) {
-    const u = d.usage;
-    const cachePct =
-      u && u.input_tokens > 0
-        ? Math.round(((u.cached_input_tokens ?? 0) / u.input_tokens) * 100)
-        : 0;
-    const tokenStr = u
-      ? ` · ${formatTok(u.input_tokens)} in (${cachePct}% cached) · ${formatTok(u.output_tokens)} out`
-      : '';
-    if (d.status === 'running') {
-      footerStatusEl.textContent = `Running · ${d.elapsed_sec ?? 0}s${tokenStr}`;
-    } else if (d.status === 'completed') {
-      footerStatusEl.textContent = `✓ Worked for ${d.elapsed_sec ?? 0}s${tokenStr}`;
+    if (state.viewMode === 'raw') {
+      const targetCell =
+        cellsWithJob.find((c) => c.id === state.rawStepId) ||
+        cellsWithJob.find((c) => c.status === 'running') ||
+        cellsWithJob[cellsWithJob.length - 1] ||
+        null;
+      state.rawStepId = targetCell?.id || null;
+      const rawPills =
+        cellsWithJob.length > 1
+          ? `<div class="raw-step-bar">${cellsWithJob
+              .map(
+                (c) =>
+                  `<button type="button" class="raw-step-pill ${c.id === state.rawStepId ? 'active' : ''}" data-raw-step="${escapeHtml(c.id)}">${escapeHtml(c.title)}</button>`
+              )
+              .join('')}</div>`
+          : '';
+      const rawText = buildRawText(targetCell?.job_detail) || '暂无原始 CLI 日志...';
+      activeOutputText = rawText;
+      activeSessionId = targetCell?.job_detail?.session_id || null;
+      innerEl.innerHTML = `${rawPills}<pre class="raw-pre">${escapeHtml(rawText)}</pre>`;
     } else {
-      footerStatusEl.textContent = `${d.status} · ${d.elapsed_sec ?? 0}s${tokenStr}`;
+      innerEl.innerHTML = renderWorkbookTimeline(wbView);
+      const lastDone = [...wbView.cells].reverse().find((c) => c.job_detail?.last_message);
+      activeOutputText = lastDone?.job_detail?.last_message || '';
+      activeSessionId = lastDone?.job_detail?.session_id || null;
     }
+
+    let inTok = 0;
+    let cachedTok = 0;
+    let outTok = 0;
+    for (const c of wbView.cells) {
+      const u = c.usage || c.job_detail?.usage;
+      if (u) {
+        inTok += Number(u.input_tokens || 0);
+        cachedTok += Number(u.cached_input_tokens || 0);
+        outTok += Number(u.output_tokens || 0);
+      }
+    }
+    const cachePct = inTok > 0 ? Math.round((cachedTok / inTok) * 100) : 0;
+    const tokStr = inTok > 0 ? ` · ${formatTok(inTok)} in (${cachePct}% cached) · ${formatTok(outTok)} out` : '';
+    footerText =
+      wbView.status === 'running'
+        ? `Workbook Running · ${wbView.elapsed_sec ?? 0}s${tokStr}`
+        : `✓ ${wbView.summary || `${wbView.cells.length} 步完成`} · ${wbView.elapsed_sec ?? 0}s${tokStr}`;
+  } else {
+    // Pure single-session Codex CLI view
+    const d = state.selectedJobDetail;
+    if (!d || d.job_id !== sel.id) {
+      innerEl.innerHTML = '<div style="color:var(--ink-muted);padding:20px 0;">正在加载 Codex 输出...</div>';
+      return;
+    }
+    activeStatus = d.status;
+    activeSessionId = d.session_id;
+
+    if (state.viewMode === 'raw') {
+      const raw = buildRawText(d) || '等待 CLI 输出流...';
+      activeOutputText = raw;
+      innerEl.innerHTML = `<pre class="raw-pre">${escapeHtml(raw)}</pre>`;
+    } else {
+      const codexVer = state.overview?.codex?.version || '';
+      const modelLine = [d.model || 'default', d.reasoning_effort || '', d.target_cwd || '']
+        .filter(Boolean)
+        .join(' · ');
+      const headerBox = `
+        <div class="cli-header-box">
+          <div class="cli-header-line1"><span>&gt;_ OpenAI Codex</span><span>${escapeHtml(codexVer)}</span></div>
+          <div class="cli-header-line2" title="${escapeHtml(modelLine)}">${escapeHtml(modelLine)}</div>
+        </div>`;
+      innerEl.innerHTML = `${headerBox}${renderJobStreamBody(d, { includePrompt: true })}`;
+      activeOutputText = d.last_message || '';
+    }
+
+    const u = d.usage;
+    const cachePct = u && u.input_tokens > 0 ? Math.round(((u.cached_input_tokens ?? 0) / u.input_tokens) * 100) : 0;
+    const tokStr = u ? ` · ${formatTok(u.input_tokens)} in (${cachePct}% cached) · ${formatTok(u.output_tokens)} out` : '';
+    footerText =
+      d.status === 'running'
+        ? `Running · ${d.elapsed_sec ?? 0}s${tokStr}`
+        : d.status === 'completed'
+          ? `✓ Worked for ${d.elapsed_sec ?? 0}s${tokStr}`
+          : `${d.status} · ${d.elapsed_sec ?? 0}s${tokStr}`;
   }
 
-  if (copySessionBtn) copySessionBtn.classList.toggle('hidden', !d.session_id);
-  if (copyOutputBtn) {
-    copyOutputBtn.classList.toggle('hidden', !d.last_message && state.viewMode !== 'raw');
-  }
+  if (footerStatusEl) footerStatusEl.textContent = footerText;
+  if (copySessionBtn) copySessionBtn.classList.toggle('hidden', !activeSessionId);
+  if (copyOutputBtn) copyOutputBtn.classList.toggle('hidden', !activeOutputText);
 
   if (vp) {
     if (state.pendingScrollToBottom) {
-      vp.scrollTop = d.status === 'running' ? vp.scrollHeight : 0;
+      vp.scrollTop = activeStatus === 'running' ? vp.scrollHeight : 0;
       state.pendingScrollToBottom = false;
-    } else if (wasNearBottom && (d.status === 'running' || state.viewMode === 'raw')) {
+    } else if (wasNearBottom && (activeStatus === 'running' || state.viewMode === 'raw')) {
       vp.scrollTop = vp.scrollHeight;
     }
   }
@@ -738,17 +1105,47 @@ async function fetchOverview() {
   applyOverviewPayload(ov);
 }
 
-async function fetchSelectedDetail() {
-  if (!state.selectedJobId) return;
-  const detail = await callAppTool('codex_app_job_detail', {
-    job_id: state.selectedJobId,
-  });
-  if (!detail) return;
+async function fetchSelectedContent() {
+  const sel = state.selectedEntry;
+  if (!sel) return;
 
-  const prevJson = JSON.stringify(state.selectedDetail);
-  const nextJson = JSON.stringify(detail);
-  if (prevJson !== nextJson) {
-    state.selectedDetail = detail;
+  if (sel.kind === 'workbook') {
+    const wb = await callAppTool('codex_app_workbook_detail', { workbook_id: sel.id });
+    if (JSON.stringify(state.selectedWorkbookDetail) !== JSON.stringify(wb)) {
+      state.selectedWorkbookDetail = wb;
+      renderTopBar();
+      renderViewport();
+    }
+    return;
+  }
+
+  if (sel.kind === 'group') {
+    const grp = (state.overview?.groups || []).find((g) => g.group === sel.id);
+    if (!grp) return;
+    const jobsAsc = [...(grp.jobs || [])].sort((a, b) => (a.started_at_ms ?? 0) - (b.started_at_ms ?? 0));
+    const results = await Promise.all(
+      jobsAsc.map((j) =>
+        callAppTool('codex_app_job_detail', { job_id: j.job_id }).catch(() => null)
+      )
+    );
+    let changed = false;
+    for (const det of results) {
+      if (!det) continue;
+      if (JSON.stringify(state.groupJobDetails.get(det.job_id)) !== JSON.stringify(det)) {
+        state.groupJobDetails.set(det.job_id, det);
+        changed = true;
+      }
+    }
+    if (changed || state.pendingScrollToBottom) {
+      renderTopBar();
+      renderViewport();
+    }
+    return;
+  }
+
+  const detail = await callAppTool('codex_app_job_detail', { job_id: sel.id });
+  if (detail && JSON.stringify(state.selectedJobDetail) !== JSON.stringify(detail)) {
+    state.selectedJobDetail = detail;
     renderTopBar();
     renderViewport();
   }
@@ -759,7 +1156,7 @@ async function refreshAll() {
   state.refreshInFlight = true;
   try {
     await fetchOverview();
-    await fetchSelectedDetail();
+    await fetchSelectedContent();
   } catch {
     // ignore transient polling errors
   } finally {
@@ -809,16 +1206,9 @@ async function saveRouting(payload) {
 }
 
 function bindEvents() {
-  document.getElementById('session-picker-btn')?.addEventListener('click', () => {
-    setPopover('sessions');
-  });
-
-  document.getElementById('model-picker-btn')?.addEventListener('click', () => {
-    setPopover('models');
-  });
-
+  document.getElementById('session-picker-btn')?.addEventListener('click', () => setPopover('sessions'));
+  document.getElementById('model-picker-btn')?.addEventListener('click', () => setPopover('models'));
   document.getElementById('popover-backdrop')?.addEventListener('click', closePopovers);
-
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closePopovers();
   });
@@ -830,14 +1220,18 @@ function bindEvents() {
   });
 
   document.getElementById('stop-job-btn')?.addEventListener('click', async () => {
-    const jobId = state.selectedDetail?.job_id || state.selectedJobId;
-    if (!jobId) return;
+    const sel = state.selectedEntry;
+    if (!sel) return;
     try {
-      await callAppTool('codex_app_cancel_job', { job_id: jobId });
-      showToast('已发送终止信号');
+      if (sel.kind === 'workbook') {
+        await callAppTool('codex_app_cancel_workbook', { workbook_id: sel.id });
+      } else if (sel.kind === 'job') {
+        await callAppTool('codex_app_cancel_job', { job_id: sel.id });
+      }
+      showToast('已发送中止信号');
       await refreshAll();
     } catch (err) {
-      showToast(`终止失败: ${err.message}`);
+      showToast(`中止失败: ${err.message}`);
     }
   });
 
@@ -847,17 +1241,17 @@ function bindEvents() {
   });
 
   document.getElementById('session-list')?.addEventListener('click', async (e) => {
-    const item = e.target.closest('.pop-item[data-job-id]');
+    const item = e.target.closest('.pop-item[data-entry-kind]');
     if (!item) return;
-    const jobId = item.getAttribute('data-job-id');
-    if (jobId) {
-      state.selectedJobId = jobId;
-      state.promptExpanded = false;
-      state.pendingScrollToBottom = true;
+    const kind = item.getAttribute('data-entry-kind');
+    const id = item.getAttribute('data-entry-id');
+    if (kind && id) {
+      selectEntry(kind, id, { scroll: true });
       closePopovers();
       renderSessionList();
       renderTopBar();
-      await fetchSelectedDetail().catch(() => {});
+      renderViewport();
+      await fetchSelectedContent().catch(() => {});
     }
   });
 
@@ -869,14 +1263,13 @@ function bindEvents() {
   });
 
   document.getElementById('save-routing-btn')?.addEventListener('click', () => {
-    const defaultModel = document.getElementById('default-model-select')?.value || null;
-    const defaultReasoningEffort = document.getElementById('default-effort-select')?.value || null;
-    saveRouting({ defaultModel, defaultReasoningEffort });
+    saveRouting({
+      defaultModel: document.getElementById('default-model-select')?.value || null,
+      defaultReasoningEffort: document.getElementById('default-effort-select')?.value || null,
+    });
   });
 
-  document.getElementById('reset-routing-btn')?.addEventListener('click', () => {
-    saveRouting({ reset: true });
-  });
+  document.getElementById('reset-routing-btn')?.addEventListener('click', () => saveRouting({ reset: true }));
 
   document.getElementById('preset-chips')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-preset-model]');
@@ -888,8 +1281,36 @@ function bindEvents() {
   });
 
   document.getElementById('viewport')?.addEventListener('click', async (e) => {
+    if (e.target.closest('#toggle-goal-btn')) {
+      state.goalExpanded = !state.goalExpanded;
+      renderViewport();
+      return;
+    }
+
     if (e.target.closest('#toggle-prompt-btn')) {
       state.promptExpanded = !state.promptExpanded;
+      renderViewport();
+      return;
+    }
+
+    const rawStepBtn = e.target.closest('[data-raw-step]');
+    if (rawStepBtn) {
+      state.rawStepId = rawStepBtn.getAttribute('data-raw-step');
+      renderViewport();
+      return;
+    }
+
+    const cellToggle = e.target.closest('[data-toggle-cell]');
+    if (cellToggle) {
+      const cellId = cellToggle.getAttribute('data-toggle-cell');
+      const wbView = buildActiveWorkbookView();
+      const cells = wbView?.cells || [];
+      const defaultExpanded = computeDefaultExpandedSet(cells);
+      const overrideKey = `${getEntryKey()}:${cellId}`;
+      const cur = state.cellOverrides.has(overrideKey)
+        ? state.cellOverrides.get(overrideKey)
+        : defaultExpanded.has(cellId);
+      state.cellOverrides.set(overrideKey, !cur);
       renderViewport();
       return;
     }
@@ -945,16 +1366,32 @@ function bindEvents() {
   });
 
   document.getElementById('copy-session-btn')?.addEventListener('click', async () => {
-    const sid = state.selectedDetail?.session_id;
+    let sid = state.selectedJobDetail?.session_id;
+    if (!sid && (state.selectedEntry?.kind === 'workbook' || state.selectedEntry?.kind === 'group')) {
+      const wbView = buildActiveWorkbookView();
+      const last = [...(wbView?.cells || [])].reverse().find((c) => c.job_detail?.session_id);
+      sid = last?.job_detail?.session_id;
+    }
     if (sid && (await copyText(sid))) {
       showToast(`已复制 Session: ${sid}`);
     }
   });
 
   document.getElementById('copy-output-btn')?.addEventListener('click', async () => {
-    const d = state.selectedDetail;
-    if (!d) return;
-    const text = state.viewMode === 'raw' ? buildRawText(d) : d.last_message || '';
+    let text = '';
+    if (state.selectedEntry?.kind === 'job') {
+      const d = state.selectedJobDetail;
+      text = state.viewMode === 'raw' ? buildRawText(d) : d?.last_message || '';
+    } else {
+      const wbView = buildActiveWorkbookView();
+      if (state.viewMode === 'raw') {
+        const target = wbView?.cells?.find((c) => c.id === state.rawStepId)?.job_detail;
+        text = buildRawText(target);
+      } else {
+        const last = [...(wbView?.cells || [])].reverse().find((c) => c.job_detail?.last_message);
+        text = last?.job_detail?.last_message || '';
+      }
+    }
     if (text && (await copyText(text))) {
       showToast(state.viewMode === 'raw' ? '已复制原始日志' : '已复制输出内容');
     }
@@ -973,7 +1410,7 @@ app.ontoolresult = (result) => {
   const payload = parseToolResultPayload(result);
   if (payload && Array.isArray(payload.groups)) {
     applyOverviewPayload(payload);
-    fetchSelectedDetail().catch(() => {});
+    fetchSelectedContent().catch(() => {});
   }
 };
 
@@ -990,6 +1427,6 @@ async function init() {
 init().catch((err) => {
   const emptyEl = document.getElementById('viewport-empty');
   if (emptyEl) {
-    emptyEl.innerHTML = `<div class="cli-header-box"><div class="cli-header-line1"><span>&gt;_ OpenAI Codex</span><span>Error</span></div><div class="cli-header-line2">${escapeHtml(err.message)}</div></div>`;
+    emptyEl.innerHTML = `<div class="cli-header-box"><div class="cli-header-line1"><span>&gt;_ OpenAI Codex Workbook</span><span>Error</span></div><div class="cli-header-line2">${escapeHtml(err.message)}</div></div>`;
   }
 });

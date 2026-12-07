@@ -118,9 +118,11 @@ async function main() {
     const toolNames = (listRes.tools || []).map((t) => t.name).sort();
     assert.deepEqual(toolNames, [
       'codex_app_cancel_job',
+      'codex_app_cancel_workbook',
       'codex_app_job_detail',
       'codex_app_overview',
       'codex_app_update_routing',
+      'codex_app_workbook_detail',
       'codex_cancel',
       'codex_dashboard',
       'codex_group_status',
@@ -130,6 +132,7 @@ async function main() {
       'codex_review',
       'codex_run',
       'codex_status',
+      'codex_workbook',
     ]);
     console.log('   PASS tools/list:', toolNames.join(', '));
 

@@ -23,12 +23,13 @@ flowchart TD
 
 ## MCP 工具与资源清单
 
-`src/server.mjs` 的 `tools/list` 列出 13 个工具。宿主依据 `_meta.ui.visibility` 区分模型可调用的工具与面板专用工具。
+`src/server.mjs` 的 `tools/list` 列出 16 个工具（10 个模型可见工具 + 6 个 App 专用工具）。宿主依据 `_meta.ui.visibility` 区分模型可调用的工具与面板专用工具。
 
 ### 模型可见工具
 
 | 工具 | 参数与行为 |
 | --- | --- |
+| `codex_workbook` | 自主协作编排工具（`implement_review_loop` / `dual_audit` / `custom`）。`src/workbook-engine.mjs` 自动维护持久化 DAG 状态机、解析 `VERDICT: PASS/REWORK` 并触发 `codex_resume` 返工，支持 `start`/`status`/`cancel`。 |
 | `codex_run` | 必填 `prompt`、`cwd`。启动 `codex exec`；可传 `group`、`task_name` 和模型路由参数。`wait_seconds: 0` 立即返回任务快照，便于并发分派。 |
 | `codex_resume` | 必填 `session_id`、`prompt`。用 `codex exec resume` 继续已保存的会话，也支持用 `"last"` 选择最近会话。 |
 | `codex_review` | 必填 Git 仓库路径 `cwd`。用 `codex review` 审查未提交的改动（`uncommitted: true`）、相对基线分支的改动（`base`）或指定提交（`commit`）。 |
@@ -41,14 +42,16 @@ flowchart TD
 
 ### App 专用工具
 
-以下四项均声明 `_meta.ui.visibility: ["app"]`，由控制台经宿主调用。
+以下六项均声明 `_meta.ui.visibility: ["app"]`，由控制台经宿主调用。
 
 | 工具 | 面板操作 |
 | --- | --- |
-| `codex_app_overview` | 无参数。读取分组任务树、任务统计和模型目录。 |
+| `codex_app_overview` | 无参数。读取 Workbook 列表、分组任务树、任务统计和模型目录。 |
+| `codex_app_workbook_detail` | 按 `workbook_id` 读取完整 Workbook 步骤及其关联任务的实时 CLI 输出流。 |
 | `codex_app_job_detail` | 按 `job_id` 获取任务详情，包括已采集的 CLI 输出，供面板刷新显示。 |
 | `codex_app_update_routing` | 用 `defaultModel`、`defaultReasoningEffort` 更新锚点的路由默认值，或用 `reset: true` 清除默认覆盖。 |
 | `codex_app_cancel_job` | 按 `job_id` 取消单个运行任务并返回快照。 |
+| `codex_app_cancel_workbook` | 按 `workbook_id` 取消整个运行中的 Workbook 及其子任务。 |
 
 ### MCP 资源
 

@@ -3,9 +3,9 @@
 # Antigravity × Codex CLI MCP Orchestrator
 
 **将 Google Antigravity（Gemini 主控大脑）与本机 OpenAI Codex CLI 执行层深度联动**<br/>
-原生 Antigravity 侧边栏 CLI 终端 · GPT 多模型分层路由 · 并发多智能体任务组 · 跨模型对抗审校闭环
+原生 Workbook 线性协作终端 · `codex_workbook` 自主接力闭环 · GPT 多模型分层路由 · 并发多智能体任务组
 
-[![Version](https://img.shields.io/badge/version-2.1.0-147E88?style=flat-square)](./package.json)
+[![Version](https://img.shields.io/badge/version-2.2.0-147E88?style=flat-square)](./package.json)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520%20(Zero%20Runtime%20Deps)-339933?style=flat-square&logo=nodedotjs&logoColor=white)](./package.json)
 [![Protocol](https://img.shields.io/badge/MCP-Stdio%20%2B%20MCP%20App-28323C?style=flat-square)](./src/server.mjs)
 [![Codex CLI](https://img.shields.io/badge/OpenAI%20Codex%20CLI-0.174%2B-A73859?style=flat-square)](./src/codex-locator.mjs)
@@ -29,7 +29,7 @@
 1. **盲区同源**：同一个模型既写代码又自查，容易放过同源边界假设（例如乐观并发控制 ABA 异常、定时器 32 位整数溢出、原型链属性碰撞、WAL 损坏尾部处理等深水区缺陷）。
 2. **黑盒不可观测**：普通后台命令执行只吐纯文本日志，难以在 IDE 侧栏实时观察多个执行代理的进度、命令执行详情与会话状态。
 
-**`antigravity-codex-mcp`** (`codex-executor` v2.1.0) 构建了一套**“策划层与执行层解耦”**的双层工作流：
+**`antigravity-codex-mcp`** (`codex-executor` v2.2.0) 构建了一套**“策划层与执行层解耦”**的双层工作流：
 
 - **Antigravity（Gemini 主控）** 担任 **Chief Orchestrator**：负责读懂需求、架构拆解、划分无冲突文件域、动态选择 GPT 模型与推理强度，并用独立隐藏测试与跨模型审查验收结果。
 - **本机 Codex CLI 集群** 担任 **Execution Workers**：在严格沙箱与持久化账本下并发执行只读审计、代码落地、单元测试与 Git 审查；遇到深水区缺陷时，通过 `codex_resume` 回到原会话定点返工闭环。
@@ -100,11 +100,17 @@ flowchart TD
 
 ## ✨ 核心能力一览
 
-### 1. 原生 Antigravity 侧边栏控制台（MCP App）
+### 1. 原生 Antigravity 侧边栏控制台（Editorial Workbook 线性终端）
 - 通过标准 MCP App 协议暴露资源 `ui://codex-executor/console.html`，并声明 Antigravity 原生 `aux_pane` 与 `global` 双入口（标题：`Codex 终端监控`）。
-- **Codex CLI 级富排版**：将 JSON/CLI 事件流渲染为结构化 Markdown 卡片、可折叠 `• Ran` 命令执行面板、自动识别文件路径生成一键跳转链接，并在主视图中过滤良性 `unrecognized configuration setting` 提示。
-- **双视图切换 + 交互控制**：支持“对话与执行实况”与“原始日志（stdout/stderr）”独立切换，可直接在侧栏修改默认 GPT 模型与推理强度或一键中止运行中的任务。
-- **零外部运行时依赖**：构建产物 [`dist/console.html`](./dist/console.html) 已预打包随仓库分发，服务本身直接用原生 Node.js ESM 模块运行。
+- **Workbook 线性叙事时间线**：90%+ 视口面积直接呈现 Codex CLI 实况流。多步协作自动串联为纵向 Cell 时间线（正在运行的 Cell 直接展开实时输出，历史完成步骤安静收起为单行摘要 + `PASS`/`REWORK` 结论标签），单任务则保持纯粹 Codex CLI 直出视图。
+- **直接内联阅读，告别“点一点”和噪点**：`• Ran <cmd>` 输出与无框 Markdown 汇报直接内联呈献，文件链接可点击直跳 Antigravity 编辑器；任务切换器与 GPT 路由设置收敛至顶部极简浮层。
+- **零外部运行时依赖**：构建产物 [`dist/console.html`](./dist/console.html) 已预打包随仓分发，服务本身直接用原生 Node.js ESM 模块运行。
+
+### 2. `codex_workbook` 自主接力闭环引擎
+无需手工轮询每一步！只需调用一次 `codex_workbook` 指定目标（`goal`）与工作流模式，后台自动推进完整 DAG：
+- **`implement_review_loop`（默认）**：`gpt-6.2-astra` 实施与自测 → `gpt-6.2-sol` 只读跨模型对抗审查（解析 `VERDICT: PASS/REWORK`） → 若发现问题自动通过 `codex_resume` 回到 Step 1 原会话定点返工 → 再由 `sol` 复核验收；若一次性通过则自动跳过返工步。
+- **`dual_audit`**：并发启动双领域只读审计（`gpt-6.2-sol` 查安全并发 + `gpt-6.2-astra` 查状态机边界），全部完成后自动汇总去重成一份 P0/P1/P2 行动报告。
+- **`custom`**：支持自定义多步依赖 DAG、`resume_from_step` 会话复用与 `{{step.<id>.output}}` 上下游输出注入。
 
 ### 2. GPT 模型与推理强度动态分层路由
 按 **`显式参数 > preset > <ANCHOR_DIR>/_runs/routing.json 默认值 > <CODEX_HOME>/config.toml`** 四级优先级解析模型与 `model_reasoning_effort`：
@@ -198,12 +204,13 @@ cd antigravity-codex-mcp
 
 ## 🛠 MCP 工具与资源参考
 
-`src/server.mjs` 共向宿主注册了 **13 个工具**（其中 9 个对模型可见、4 个仅供侧边栏 UI 面板调用）与 **1 个 MCP App 资源**。
+`src/server.mjs` 共向宿主注册了 **16 个工具**（其中 **10 个对模型可见**、**6 个仅供侧边栏 UI 面板调用**）与 **1 个 MCP App 资源**。
 
-### 模型可调用工具（9 个）
+### 模型可调用工具（10 个）
 
 | 工具名 | 核心参数 | 功能说明 |
 |---|---|---|
+| `codex_workbook` | `action?` (`start`\|`status`\|`cancel`), `cwd?`, `goal?`, `mode?` (`implement_review_loop`\|`dual_audit`\|`custom`), `title?`, `steps?`, `workbook_id?`, `wait_seconds?` | **自主多步协作引擎**：一键启动“实现→对抗审查→原会话返工→复核”或“双线并发审计→汇总”DAG，或查询/中止协作流 |
 | `codex_run` | `cwd`, `prompt`, `group?`, `task_name?`, `preset?`, `model?`, `reasoning_effort?`, `sandbox?`, `use_anchor_project?`, `worktree?`, `wait_seconds?` | 启动新的 `codex exec` 子任务；设 `wait_seconds: 0` 立即返回 `job_id`，适合并发分派 |
 | `codex_resume` | `session_id` (或 `"last"`), `prompt`, `group?`, `task_name?`, `model?`, `reasoning_effort?`, `wait_seconds?` | 沿用既有 Codex 会话上下文继续执行或定点返工 |
 | `codex_review` | `cwd`, `uncommitted?`, `base?`, `commit?`, `prompt?`, `wait_seconds?` | 调用 `codex review` 对 Git 工作区改动、分支差异或指定 Commit 执行代码审查 |
@@ -214,14 +221,16 @@ cd antigravity-codex-mcp
 | `codex_dashboard` | *(无参数)* | 返回运行统计并附带 `structuredContent`，触发 Antigravity 打开原生侧边栏终端 |
 | `codex_info` | `refresh?` | 检查当前探测到的 `codex` 可执行文件、版本号、锚点路径、默认模型与最近任务 |
 
-### 面板专用工具（4 个，`_meta.ui.visibility: ["app"]`）
+### 面板专用工具（6 个，`_meta.ui.visibility: ["app"]`）
 
 | 工具名 | 说明 |
 |---|---|
-| `codex_app_overview` | 读取任务组树、统计计数与模型目录 |
+| `codex_app_overview` | 读取 Workbook 列表、任务组树、统计计数与模型目录 |
+| `codex_app_workbook_detail` | 按 `workbook_id` 拉取完整 Workbook 状态及各步骤关联的实时 CLI 流 |
 | `codex_app_job_detail` | 按 `job_id` 拉取结构化对话卡片（`transcript_items`）与原始终端流（`terminal_lines`） |
 | `codex_app_update_routing` | 在侧边栏内实时更新默认 GPT 模型/推理强度或重置默认值 |
 | `codex_app_cancel_job` | 从侧边栏 UI 一键中止指定任务 |
+| `codex_app_cancel_workbook` | 从侧边栏 UI 一键中止正在执行的自主协作 Workbook |
 
 ### MCP 资源（1 个）
 
@@ -276,7 +285,8 @@ python scripts/generate-quality-chart.py
 ```text
 antigravity-codex-mcp/
 ├── src/
-│   ├── server.mjs               # Stdio JSON-RPC 2.0 MCP Server (9 模型工具 + 4 App 工具 + UI 资源)
+│   ├── server.mjs               # Stdio JSON-RPC 2.0 MCP Server (10 模型工具 + 6 App 工具 + UI 资源)
+│   ├── workbook-engine.mjs      # 自主 DAG 协作引擎 (implement_review_loop / dual_audit / custom)
 │   ├── job-manager.mjs          # Codex 进程调度、任务组管理、ANSI/事件流解析与状态机
 │   ├── codex-locator.mjs        # 跨位置自动探测最高版本 Codex CLI 可执行文件
 │   ├── models-catalog.mjs       # models_cache.json / config.toml 读取与四级路由解析
@@ -299,7 +309,7 @@ antigravity-codex-mcp/
 │   ├── impl_orchestrated/       # Gemini + Codex 协同 + 对抗返工实现
 │   └── results.json             # 全量实测结果数据
 ├── test/
-│   ├── unit.test.mjs            # 离线单元测试 (11/11)
+│   ├── unit.test.mjs            # 离线单元测试 (16/16)
 │   ├── mcp-app-test.mjs         # MCP App 协议与终端流校验
 │   ├── orchestrator-test.mjs    # 双模型并发编排端到端测试
 │   └── smoke-test.mjs           # 基础冒烟测试
