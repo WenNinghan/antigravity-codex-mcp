@@ -17,43 +17,47 @@ flowchart TD
     routing -->|读写 routing.json| ledger
 ```
 
-- **执行与分组。** `src/job-manager.mjs` 为每次执行分配 `job_id`。多个任务可共用 `group`，用 `task_name` 区分。默认锚点模式下，`codex_run` 用 `-C` 指向锚点目录。目标目录与锚点不同时，服务用 `--add-dir` 加入目标目录，并把目标路径写入提示词。设置 `use_anchor_project: false` 时直接在目标目录启动，`worktree: true` 也会关闭锚点模式。
-- **持久化。** `src/ledger.mjs` 将运行摘要写入 `<ANCHOR_DIR>/_runs/index.json`，按启动时间保留最近 500 条；每个任务的详情单独写入 `_runs/jobs/<job_id>.json`。服务启动时，将索引中遗留的 `running` 记录标为 `interrupted`。历史记录可用于回查，继续对话则需要 Codex 的 `session_id`。
-- **原生控制台。** `codex_dashboard` 返回摘要和结构化概览，并声明 Antigravity 的 `aux_pane` 与 `global` 入口。宿主从 MCP 资源加载 HTML，面板通过 App 工具每 1.5 秒轮询任务树与 Workbook 详情。独立 HTTP 看板另有启动入口 `src/dashboard-standalone.mjs`。
+- **执行与分组。** `src/job-manager.mjs` 为每次执行分配 `job_id`，内置并发上限池（`CODEX_MAX_CONCURRENCY`，默认 `4`）与超时/卡死看门狗。v3.0 默认 `use_anchor_project: false` 直接在 `-C <targetCwd>` 启动以保留目标仓原生 `AGENTS.md` 与 Git 上下文；同时所有运行账本、任务组与 Workbook 仍统一持久化在 `CODEX_ANCHOR_DIR/_runs/`。支持 `codex exec`、`resume`（含 `-i` 传图）、`fork`、`exec review --json`、`queue` 与 `--output-schema`。
+- **持久化与证据。** `src/ledger.mjs` 采用串行化异步防抖落盘并将摘要写入 `<ANCHOR_DIR>/_runs/index.json`（保留最近 500 条），详情写入 `_runs/jobs/<job_id>.json`。返回给模型的状态快照统一经 `formatPersistedJobSnapshot` 裁剪大日志并附带 `src/evidence.mjs` 采集的客观 `changed_files`、`git_diff_stat`、`commands_summary` 与 `verify_result`。服务退出时自动终止全部活跃子进程树并刷盘。
+- **原生控制台。** `codex_dashboard` 返回摘要和结构化概览，并声明 Antigravity 的 `aux_pane` 与 `global` 入口。面板采用自适应降频轮询（活跃 `1.5s` / 空闲 `8s` / 隐藏暂停），并支持通过 `app.sendMessage`、`app.updateModelContext` 与 `codex_app_workbook_decision` 与主对话双向联动。
 
 ![Workbook 线性协作控制台](./assets/console_workbook_live.png)
 
 ## MCP 工具与资源清单
 
-`src/server.mjs` 的 `tools/list` 列出 16 个工具（10 个模型可见工具 + 6 个 App 专用工具）。宿主依据 `_meta.ui.visibility` 区分模型可调用的工具与面板专用工具。
+`src/server.mjs` 的 `tools/list` 列出 20 个工具（13 个模型可见工具 + 7 个 App 专用工具）。宿主依据 `_meta.ui.visibility` 区分模型可调用的工具与面板专用工具。
 
 ### 模型可见工具
 
 | 工具 | 参数与行为 |
 | --- | --- |
-| `codex_workbook` | 自主协作编排工具（`implement_review_loop` / `dual_audit` / `custom`）。`src/workbook-engine.mjs` 自动维护持久化 DAG 状态机、解析 `VERDICT: PASS/REWORK` 并触发 `codex_resume` 返工，支持 `start`/`status`/`cancel`。 |
-| `codex_run` | 必填 `prompt`、`cwd`。启动 `codex exec`；可传 `group`、`task_name` 和模型路由参数。`wait_seconds: 0` 立即返回任务快照，便于并发分派。 |
-| `codex_resume` | 必填 `session_id`、`prompt`。用 `codex exec resume` 继续已保存的会话，也支持用 `"last"` 选择最近会话。 |
-| `codex_review` | 必填 Git 仓库路径 `cwd`。用 `codex review` 审查未提交的改动（`uncommitted: true`）、相对基线分支的改动（`base`）或指定提交（`commit`）。 |
-| `codex_status` | 按 `job_id` 获取任务快照。可传 `wait_seconds` 等待完成或超时。 |
-| `codex_group_status` | 省略 `group` 时列出各组及其任务。指定组可查看计数和详情；配合 `wait_seconds`，可用 `wait_mode` 等待当前运行任务全部完成（`all`）、任一完成（`any`）或立即返回（`none`）。 |
-| `codex_cancel` | 传 `job_id` 终止单个运行任务，或传 `group` 终止该组的运行任务。 |
-| `codex_models` | 读取本机模型缓存、推理级别和路由默认值。用 `include_hidden` 包含隐藏模型，用 `set_default_model`、`set_default_reasoning_effort` 更新默认值，用 `reset_defaults: true` 清除两项默认覆盖。 |
-| `codex_dashboard` | 无参数。返回当前锚点、组数、运行数与任务总数，并向原生 MCP App 提供 `structuredContent`。 |
-| `codex_info` | 查看 Codex 可执行文件探测结果、版本、锚点、有效默认值和任务摘要。`refresh: true` 强制重新探测。 |
+| `codex_workbook` | v3.0 真事件驱动自主协作引擎（`implement_review_loop` / `dual_audit` / `custom`）。支持 0-Token `verify_cmd` 门禁、严格 `--output-schema` 裁决、多轮有限返工（`max_rework_rounds`）、`needs_attention` 诚实终态、`approval_gate` 审批闸门与 `wait_mode: "step"` 唤醒。 |
+| `codex_run` | 必填 `prompt`、`cwd`。启动 `codex exec`；支持 `context_pack`、`verify_cmd`、`output_schema`、超时看门狗与并发队列。`wait_seconds: 0` 立即返回任务快照。 |
+| `codex_resume` | 必填 `session_id`、`prompt`。用 `codex exec resume` 继续已保存会话，支持 `images` 多模态传图、`output_schema` 与后置 `verify_cmd`。 |
+| `codex_fork` | 必填 `session_id`、`prompt`。用 `codex exec fork` 从已读热仓库的父会话分叉出独立并发子会话，共享前置上下文缓存。 |
+| `codex_review` | 必填 Git 仓库路径 `cwd`。用 `codex exec review --json` 审查未提交改动、分支差异或指定提交，支持跨模型选型与 `output_schema`。 |
+| `codex_steer` | 通过 `codex queue` 向运行中会话注入实时纠偏消息（按 `job_id` 或 `session_id`）。 |
+| `codex_logs` | 按需分页读取单个任务的 `transcript` 或 `terminal` 日志，支持 `only_errors: true` 过滤。 |
+| `codex_status` | 按 `job_id` 获取精简客观证据快照，可传 `wait_seconds` 等待完成。 |
+| `codex_group_status` | 省略 `group` 时列出各组；指定组可按 `wait_mode`（`all`/`any`/`step`/`none`）等待并获取防爆裁剪后的组内任务快照。 |
+| `codex_cancel` | 传 `job_id` 终止单个运行/排队任务，或传 `group` 终止该组全部活跃任务。 |
+| `codex_models` | 读取本机模型缓存、推理级别和路由默认值，或更新/重置全局默认覆盖。 |
+| `codex_dashboard` | 无参数。返回当前统计与结构化概览，打开原生 `Codex 终端监控` 侧边栏面板。 |
+| `codex_info` | 查看 Codex 可执行文件探测结果、版本、并发池、内置 Schema 与默认路由。 |
 
 ### App 专用工具
 
-以下六项均声明 `_meta.ui.visibility: ["app"]`，由控制台经宿主调用。
+以下七项均声明 `_meta.ui.visibility: ["app"]`，由控制台经宿主调用。
 
 | 工具 | 面板操作 |
 | --- | --- |
-| `codex_app_overview` | 无参数。读取 Workbook 列表、分组任务树、任务统计和模型目录。 |
+| `codex_app_overview` | 无参数。读取 Workbook 列表、分组任务树、任务统计与模型目录。 |
 | `codex_app_workbook_detail` | 按 `workbook_id` 读取完整 Workbook 步骤及其关联任务的实时 CLI 输出流。 |
-| `codex_app_job_detail` | 按 `job_id` 获取任务详情，包括已采集的 CLI 输出，供面板刷新显示。 |
-| `codex_app_update_routing` | 用 `defaultModel`、`defaultReasoningEffort` 更新锚点的路由默认值，或用 `reset: true` 清除默认覆盖。 |
-| `codex_app_cancel_job` | 按 `job_id` 取消单个运行任务并返回快照。 |
-| `codex_app_cancel_workbook` | 按 `workbook_id` 取消整个运行中的 Workbook 及其子任务。 |
+| `codex_app_job_detail` | 按 `job_id` 获取任务完整详情（含 `terminal_lines` 与 `transcript_items`）。 |
+| `codex_app_update_routing` | 用 `defaultModel`、`defaultReasoningEffort` 更新默认路由，或 `reset: true` 恢复继承。 |
+| `codex_app_cancel_job` | 按 `job_id` 取消单个运行/排队任务。 |
+| `codex_app_cancel_workbook` | 按 `workbook_id` 取消整个运行或暂停中的 Workbook 及其子任务。 |
+| `codex_app_workbook_decision` | 对处于 `waiting_approval` 闸门的 Workbook 执行 `continue`（可附带 `note`）或 `abort`。 |
 
 ### MCP 资源
 

@@ -22,7 +22,10 @@ const state = {
   search: '',
   routingDirty: false,
   refreshInFlight: false,
+  refreshTimer: null,
   pendingScrollToBottom: false,
+  canMessage: false,
+  canUpdateContext: false,
 };
 
 function escapeHtml(str) {
@@ -283,7 +286,7 @@ function parseToolResultPayload(result) {
   return null;
 }
 
-const app = new App({ name: 'codex-executor-console', version: '2.2.0' }, {});
+const app = new App({ name: 'codex-executor-console', version: '3.0.0' }, {});
 
 async function callAppTool(name, args = {}) {
   const res = await app.callServerTool({ name, arguments: args });
@@ -447,10 +450,11 @@ function renderTopBar() {
     if (nameEl) nameEl.textContent = 'Codex 终端监控';
   }
 
-  const runningJobs = ov?.totals?.running ?? 0;
+  const runningJobs = (ov?.totals?.running ?? 0) + (ov?.totals?.queued ?? 0);
   if (badgeEl) {
     if (runningJobs > 0) {
-      badgeEl.textContent = `${runningJobs} 运行中`;
+      const q = ov?.totals?.queued ?? 0;
+      badgeEl.textContent = q > 0 ? `${ov?.totals?.running ?? 0} 运行 · ${q} 排队` : `${runningJobs} 运行中`;
       badgeEl.classList.remove('hidden');
     } else {
       badgeEl.classList.add('hidden');
@@ -458,7 +462,10 @@ function renderTopBar() {
   }
 
   if (stopBtn) {
-    const canStop = cur && cur.status === 'running' && (cur.kind === 'workbook' || cur.kind === 'job');
+    const canStop =
+      cur &&
+      (cur.status === 'running' || cur.status === 'queued' || cur.status === 'waiting_approval') &&
+      (cur.kind === 'workbook' || cur.kind === 'job');
     stopBtn.classList.toggle('hidden', !canStop);
   }
 
@@ -724,6 +731,17 @@ function renderCliItem(item, jobId, idx) {
     return `<div class="cli-err">${escapeHtml(item.text || '')}</div>`;
   }
 
+  if (item.kind === 'steer') {
+    return `<div class="cli-steer"><strong>[STEER]</strong> ${escapeHtml(item.text || '')}</div>`;
+  }
+
+  if (item.kind === 'verify') {
+    const passed = Boolean(item.passed);
+    const out = String(item.output || '').trim();
+    const outBlock = out ? `<pre class="cli-step-out" style="margin-top:4px;">${escapeHtml(out.slice(0, 1200))}</pre>` : '';
+    return `<div class="cli-verify-card ${passed ? '' : 'fail'}"><div><strong>${passed ? '✓ VERIFY PASS' : '✗ VERIFY FAIL'}</strong> · ${escapeHtml(item.command || '')} (${escapeHtml(item.elapsed_sec ?? 0)}s)</div>${outBlock}</div>`;
+  }
+
   return '';
 }
 
@@ -772,9 +790,11 @@ function renderJobStreamBody(detail, { includePrompt = false } = {}) {
 }
 
 function computeDefaultExpandedSet(cells) {
-  const runningIds = cells.filter((c) => c.status === 'running').map((c) => c.id);
-  if (runningIds.length > 0) {
-    return new Set(runningIds);
+  const activeIds = cells
+    .filter((c) => c.status === 'running' || c.status === 'waiting_approval')
+    .map((c) => c.id);
+  if (activeIds.length > 0) {
+    return new Set(activeIds);
   }
   const latestActive = [...cells]
     .reverse()
@@ -801,6 +821,32 @@ function renderWorkbookTimeline(wbView) {
     wbView.summary || '',
   ].filter(Boolean);
 
+  const waitingCell = cells.find((c) => c.status === 'waiting_approval');
+  const approvalBannerHtml =
+    wbView.kind === 'workbook' && wbView.status === 'waiting_approval' && waitingCell
+      ? `
+        <div class="approval-banner">
+          <div class="approval-banner-head">
+            <span>⏸ 审批闸门已暂停：等待放行「${escapeHtml(waitingCell.title)}」</span>
+          </div>
+          <div class="approval-banner-row">
+            <input type="text" class="approval-note-input" id="wb-approval-note" placeholder="可选：补充给下一步 Codex 的纠偏指示..." />
+            <button type="button" class="approval-btn primary" data-wb-decision="continue">批准继续</button>
+            <button type="button" class="approval-btn danger" data-wb-decision="abort">中止</button>
+          </div>
+        </div>`
+      : '';
+
+  const needsAttnBannerHtml =
+    wbView.status === 'needs_attention'
+      ? `
+        <div class="approval-banner">
+          <div class="approval-banner-head">
+            <span>⚠ 返工轮次已达上限，最终审查仍为 REWORK（需大脑或人工介入）</span>
+          </div>
+        </div>`
+      : '';
+
   const headerHtml = `
     <div class="wb-header">
       <div class="wb-title-row">
@@ -822,11 +868,19 @@ function renderWorkbookTimeline(wbView) {
           ? `<div class="wb-progress-track"><div class="wb-progress-bar" style="width:${Math.max(8, pct)}%"></div></div>`
           : ''
       }
+      ${approvalBannerHtml}
+      ${needsAttnBannerHtml}
     </div>`;
 
   const cellsHtml = cells
     .map((cell) => {
-      const canExpand = Boolean(cell.job_detail || cell.status === 'running' || cell.status === 'completed' || cell.status === 'failed');
+      const canExpand = Boolean(
+        cell.job_detail ||
+          cell.verify_result ||
+          cell.status === 'running' ||
+          cell.status === 'completed' ||
+          cell.status === 'failed'
+      );
       const overrideKey = `${entryKey}:${cell.id}`;
       const isExpanded = canExpand
         ? state.cellOverrides.has(overrideKey)
@@ -842,18 +896,27 @@ function renderWorkbookTimeline(wbView) {
           ? '✓'
           : cell.status === 'running'
             ? '●'
-            : cell.status === 'failed'
-              ? '✗'
-              : cell.status === 'skipped'
-                ? '—'
-                : '○';
+            : cell.status === 'waiting_approval'
+              ? '⏸'
+              : cell.status === 'failed'
+                ? '✗'
+                : cell.status === 'skipped'
+                  ? '—'
+                  : '○';
 
+      const issueCount = Array.isArray(cell.structured_output?.blocking_issues)
+        ? cell.structured_output.blocking_issues.length
+        : Array.isArray(cell.structured_output?.findings)
+          ? cell.structured_output.findings.length
+          : 0;
       const verdictHtml = cell.verdict
-        ? `<span class="verdict-pill ${cell.verdict === 'PASS' ? 'pass' : 'rework'}">${escapeHtml(cell.verdict)}</span>`
-        : '';
+        ? `<span class="verdict-pill ${cell.verdict === 'PASS' ? 'pass' : 'rework'}">${escapeHtml(cell.verdict)}${issueCount > 0 ? ` · ${issueCount}` : ''}</span>`
+        : cell.status === 'waiting_approval'
+          ? '<span class="verdict-pill warn">等待审批</span>'
+          : '';
 
       const metaRight = [
-        cell.model || '',
+        cell.role === 'gate' ? '0-token gate' : cell.model || '',
         cell.status === 'completed' || cell.status === 'failed' ? `${cell.elapsed_sec ?? 0}s` : '',
       ]
         .filter(Boolean)
@@ -873,12 +936,19 @@ function renderWorkbookTimeline(wbView) {
         </button>`;
 
       let contentHtml = '';
-      if (cell.status === 'pending' || cell.status === 'skipped') {
-        const note = cell.skip_reason || (cell.status === 'pending' ? '等待前置步骤完成后自动接力' : '已跳过');
+      if (cell.status === 'pending' || cell.status === 'skipped' || cell.status === 'waiting_approval') {
+        const note =
+          cell.status === 'waiting_approval'
+            ? '已命中审批闸门，请在上方面板或向 Gemini 确认放行或中止'
+            : cell.skip_reason || (cell.status === 'pending' ? '等待前置步骤完成后自动接力' : '已跳过');
         contentHtml = `<div class="wb-cell-preview" style="cursor:default;">${escapeHtml(note)}</div>`;
       } else if (!isExpanded) {
         const snippet = cell.preview || (cell.error ? `Error: ${cell.error}` : '点击展开查看执行细节');
         contentHtml = `<div class="wb-cell-preview" data-toggle-cell="${escapeHtml(cell.id)}">${escapeHtml(snippet)}</div>`;
+      } else if (cell.role === 'gate' && cell.verify_result) {
+        const vr = cell.verify_result;
+        const outText = [vr.stdout_tail, vr.stderr_tail].filter(Boolean).join('\n');
+        contentHtml = `<div class="wb-cell-body"><div class="cli-verify-card ${vr.passed ? '' : 'fail'}"><div><strong>${vr.passed ? '✓ GATE PASS' : '✗ GATE FAIL'}</strong> · ${escapeHtml(vr.command)} (exit=${escapeHtml(vr.exit_code ?? (vr.timed_out ? 'TIMEOUT' : 'null'))}, ${escapeHtml(vr.elapsed_sec ?? 0)}s)</div>${outText ? `<pre class="cli-step-out" style="margin-top:6px;">${escapeHtml(outText)}</pre>` : ''}</div></div>`;
       } else {
         const jobDetail = cell.job_detail;
         contentHtml = `<div class="wb-cell-body">${renderJobStreamBody(jobDetail, { includePrompt: false })}</div>`;
@@ -968,6 +1038,8 @@ function renderViewport() {
   const footerStatusEl = document.getElementById('footer-status');
   const copySessionBtn = document.getElementById('copy-session-btn');
   const copyOutputBtn = document.getElementById('copy-output-btn');
+  const sendGeminiBtn = document.getElementById('send-gemini-btn');
+  const attachCtxBtn = document.getElementById('attach-ctx-btn');
   const emptyVerEl = document.getElementById('empty-ver');
 
   if (emptyVerEl && state.overview?.codex?.version) {
@@ -981,6 +1053,8 @@ function renderViewport() {
     if (footerStatusEl) footerStatusEl.textContent = state.overview?.codex?.version || '就绪';
     copySessionBtn?.classList.add('hidden');
     copyOutputBtn?.classList.add('hidden');
+    sendGeminiBtn?.classList.add('hidden');
+    attachCtxBtn?.classList.add('hidden');
     return;
   }
 
@@ -1089,6 +1163,8 @@ function renderViewport() {
   if (footerStatusEl) footerStatusEl.textContent = footerText;
   if (copySessionBtn) copySessionBtn.classList.toggle('hidden', !activeSessionId);
   if (copyOutputBtn) copyOutputBtn.classList.toggle('hidden', !activeOutputText);
+  if (sendGeminiBtn) sendGeminiBtn.classList.toggle('hidden', !(state.canMessage && sel));
+  if (attachCtxBtn) attachCtxBtn.classList.toggle('hidden', !(state.canUpdateContext && sel));
 
   if (vp) {
     if (state.pendingScrollToBottom) {
@@ -1149,6 +1225,87 @@ async function fetchSelectedContent() {
     renderTopBar();
     renderViewport();
   }
+}
+
+function buildCurrentContextSnippet() {
+  const sel = state.selectedEntry;
+  if (!sel) return null;
+
+  if (sel.kind === 'workbook' && state.selectedWorkbookDetail) {
+    const wb = state.selectedWorkbookDetail;
+    const stepLines = (wb.steps || []).map(
+      (s) => `- [${s.status}${s.verdict ? `/${s.verdict}` : ''}] ${s.title}: ${s.preview || s.error || ''}`
+    );
+    const issues = Array.isArray(wb.remaining_issues) && wb.remaining_issues.length > 0
+      ? `\n未闭环缺陷：\n${JSON.stringify(wb.remaining_issues, null, 2)}`
+      : '';
+    return {
+      label: `Workbook: ${wb.title}`,
+      text: [
+        `[Codex Workbook · ${wb.title}] (id=${wb.workbook_id}, status=${wb.status}, cwd=${wb.cwd})`,
+        wb.summary ? `摘要：${wb.summary}` : '',
+        '步骤进展：',
+        ...stepLines,
+        issues,
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 6000),
+    };
+  }
+
+  if (sel.kind === 'job' && state.selectedJobDetail) {
+    const d = state.selectedJobDetail;
+    const files = Array.isArray(d.changed_files) && d.changed_files.length > 0
+      ? `改动文件：${d.changed_files.join(', ')}`
+      : '';
+    return {
+      label: `Codex: ${d.task_name || d.job_id}`,
+      text: [
+        `[Codex Job · ${d.task_name || d.job_id}] (job_id=${d.job_id}, session_id=${d.session_id || 'none'}, status=${d.status}, model=${d.model || 'default'})`,
+        files,
+        d.error ? `错误：${d.error}` : '',
+        d.last_message ? `输出摘要：\n${String(d.last_message).slice(0, 4000)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    };
+  }
+
+  const wbView = buildActiveWorkbookView();
+  if (wbView) {
+    return {
+      label: `Group: ${wbView.title}`,
+      text: `[Codex 任务组 · ${wbView.title}] (${wbView.cells.length} 步, status=${wbView.status})\n${wbView.cells
+        .map((c) => `- [${c.status}] ${c.title}: ${c.preview || c.error || ''}`)
+        .join('\n')}`.slice(0, 5000),
+    };
+  }
+  return null;
+}
+
+function hasActiveWork() {
+  const ov = state.overview;
+  if (!ov) return true;
+  if ((ov.totals?.running ?? 0) > 0 || (ov.totals?.queued ?? 0) > 0) return true;
+  if ((ov.workbooks || []).some((w) => w.status === 'running' || w.status === 'waiting_approval')) {
+    return true;
+  }
+  return false;
+}
+
+function scheduleNextRefresh() {
+  if (state.refreshTimer) {
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = null;
+  }
+  if (document.hidden) return;
+  const delayMs = hasActiveWork() ? 1500 : 8000;
+  state.refreshTimer = setTimeout(async () => {
+    state.refreshTimer = null;
+    await refreshAll();
+    scheduleNextRefresh();
+  }, delayMs);
 }
 
 async function refreshAll() {
@@ -1293,6 +1450,28 @@ function bindEvents() {
       return;
     }
 
+    const decisionBtn = e.target.closest('[data-wb-decision]');
+    if (decisionBtn) {
+      const decision = decisionBtn.getAttribute('data-wb-decision');
+      const note = document.getElementById('wb-approval-note')?.value?.trim() || '';
+      const sel = state.selectedEntry;
+      if (sel?.kind === 'workbook' && decision) {
+        try {
+          await callAppTool('codex_app_workbook_decision', {
+            workbook_id: sel.id,
+            decision,
+            ...(note ? { note } : {}),
+          });
+          showToast(decision === 'abort' ? '已中止 Workbook' : '已批准放行，继续执行');
+          await refreshAll();
+          scheduleNextRefresh();
+        } catch (err) {
+          showToast(`审批操作失败: ${err.message}`);
+        }
+      }
+      return;
+    }
+
     const rawStepBtn = e.target.closest('[data-raw-step]');
     if (rawStepBtn) {
       state.rawStepId = rawStepBtn.getAttribute('data-raw-step');
@@ -1365,6 +1544,44 @@ function bindEvents() {
     }
   });
 
+  document.getElementById('send-gemini-btn')?.addEventListener('click', async () => {
+    const snippet = buildCurrentContextSnippet();
+    if (!snippet) return;
+    try {
+      await app.sendMessage({
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `请结合以下 Codex 执行实况帮我分析并给出下一步建议：\n\n${snippet.text}`,
+          },
+        ],
+      });
+      showToast('已发送给 Gemini 主对话');
+    } catch (err) {
+      showToast(`发送失败: ${err.message}`);
+    }
+  });
+
+  document.getElementById('attach-ctx-btn')?.addEventListener('click', async () => {
+    const snippet = buildCurrentContextSnippet();
+    if (!snippet) return;
+    try {
+      await app.updateModelContext({
+        content: [
+          {
+            type: 'text',
+            text: snippet.text,
+            _meta: { 'com.google.antigravity/ui': { label: snippet.label } },
+          },
+        ],
+      });
+      showToast('已附加到下条消息上下文');
+    } catch (err) {
+      showToast(`附加失败: ${err.message}`);
+    }
+  });
+
   document.getElementById('copy-session-btn')?.addEventListener('click', async () => {
     let sid = state.selectedJobDetail?.session_id;
     if (!sid && (state.selectedEntry?.kind === 'workbook' || state.selectedEntry?.kind === 'group')) {
@@ -1419,9 +1636,20 @@ app.onhostcontextchanged = applyTheme;
 async function init() {
   bindEvents();
   await app.connect();
+  const caps = app.getHostCapabilities?.() || {};
+  state.canMessage = Boolean(caps.message);
+  state.canUpdateContext = Boolean(caps.updateModelContext);
   applyTheme(app.getHostContext());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      refreshAll().finally(scheduleNextRefresh);
+    } else if (state.refreshTimer) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
+  });
   await refreshAll();
-  setInterval(refreshAll, 1500);
+  scheduleNextRefresh();
 }
 
 init().catch((err) => {

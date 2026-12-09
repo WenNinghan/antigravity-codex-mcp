@@ -7,12 +7,26 @@ import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 
 import {
-  loadJobDetail, loadJobIndex, markStaleRunningJobsInterrupted, saveJobRecord, writeJsonAtomic,
+  enqueueJobPersist,
+  flushPendingLedgerWrites,
+  formatPersistedJobSnapshot,
+  loadJobDetail,
+  loadJobIndex,
+  markStaleRunningJobsInterrupted,
+  saveJobRecord,
+  writeJsonAtomic,
 } from '../src/ledger.mjs';
 import {
   getRoutingSettings, resolveEffectiveModelConfig, updateRoutingSettings,
 } from '../src/models-catalog.mjs';
 import { getCodexInfo } from '../src/codex-locator.mjs';
+import { runVerifyCommand, summarizeCommands } from '../src/evidence.mjs';
+import {
+  BUILTIN_SCHEMAS,
+  formatBlockingIssuesForPrompt,
+  parseStructuredOutput,
+  resolveOutputSchema,
+} from '../src/schemas.mjs';
 import {
   createWorkbookEngine,
   markStaleRunningWorkbooksInterrupted,
@@ -269,9 +283,16 @@ function createMockJobDeps(handlers = {}) {
       await new Promise((r) => setTimeout(r, 8));
       if (job.status === 'cancelled') return job;
       const outcome = handler ? await handler(params, calls) : { last_message: 'ok' };
+      const delayMs = outcome?.delayMs ?? 8;
+      if (delayMs > 8) {
+        await new Promise((r) => setTimeout(r, delayMs - 8));
+      }
       if (job.status !== 'cancelled') {
         job.status = outcome?.status || 'completed';
         job.last_message = outcome?.last_message ?? '';
+        job.structured_output = outcome?.structured_output ?? null;
+        job.changed_files = outcome?.changed_files ?? [];
+        job.git_diff_stat = outcome?.git_diff_stat ?? '';
         job.error = outcome?.error ?? null;
       }
       return job;
@@ -292,6 +313,7 @@ function createMockJobDeps(handlers = {}) {
     deps: {
       startExec: (params) => spawnMock('exec', params),
       startResume: (params) => spawnMock('resume', params),
+      startFork: (params) => spawnMock('fork', params),
       waitForJob: async (jobId) => {
         const j = mockJobs.get(jobId);
         await j.donePromise;
@@ -303,6 +325,15 @@ function createMockJobDeps(handlers = {}) {
         return { ...j };
       },
       getLiveJobDetail: (jobId) => mockJobs.get(jobId) || null,
+      runVerifyCommand: handlers.runVerifyCommand || (async (cmd) => ({
+        command: cmd,
+        passed: true,
+        exit_code: 0,
+        timed_out: false,
+        elapsed_sec: 0.05,
+        stdout_tail: 'All tests passed',
+        stderr_tail: '',
+      })),
     },
   };
 }
@@ -427,4 +458,390 @@ test('markStaleRunningWorkbooksInterrupted transitions abandoned running workboo
   assert.equal(recoveredFull.status, 'interrupted');
   assert.equal(recoveredFull.steps[0].status, 'interrupted');
   assert.equal(recoveredFull.steps[1].status, 'cancelled');
+});
+
+test('formatPersistedJobSnapshot strips bloated logs, caps long messages, and keeps objective evidence', () => {
+  const hugeMsg = 'A'.repeat(20_000);
+  const fullRecord = {
+    job_id: 'job_huge',
+    kind: 'exec',
+    group: 'G',
+    task_name: 'T',
+    status: 'completed',
+    session_id: 'sess-1',
+    target_cwd: anchor,
+    elapsed_sec: 12.3,
+    exit_code: 0,
+    last_message: hugeMsg,
+    recent_events: Array.from({ length: 40 }, (_, i) => `ev-${i}`),
+    terminal_lines: Array.from({ length: 600 }, (_, i) => ({ ts: '00:00:00', level: 'stdout', text: `line ${i}` })),
+    transcript_items: Array.from({ length: 300 }, (_, i) => ({ kind: 'command', command: `cmd ${i}`, output: 'X'.repeat(4000) })),
+    changed_files: ['src/a.mjs', 'src/b.mjs'],
+    git_diff_stat: ' src/a.mjs | 10 +++++++---',
+    commands_summary: [{ command: 'npm test', exit_code: 0, failed: false }],
+    structured_output: { verdict: 'PASS', summary: 'clean' },
+    verify_result: { command: 'npm test', passed: true, exit_code: 0, elapsed_sec: 0.4 },
+  };
+
+  const snap = formatPersistedJobSnapshot(fullRecord, { maxMessageChars: 1000 });
+  assert.equal(snap.terminal_lines, undefined);
+  assert.equal(snap.transcript_items, undefined);
+  assert.equal(snap.last_message_truncated, true);
+  assert.ok(snap.last_message.length < 1300);
+  assert.equal(snap.recent_events.length, 15);
+  assert.equal(snap.recent_events[0], 'ev-25');
+  assert.deepEqual(snap.changed_files, ['src/a.mjs', 'src/b.mjs']);
+  assert.equal(snap.git_diff_stat, ' src/a.mjs | 10 +++++++---');
+  assert.deepEqual(snap.structured_output, { verdict: 'PASS', summary: 'clean' });
+  assert.equal(snap.verify_result.passed, true);
+});
+
+test('enqueueJobPersist coalesces concurrent async writes safely and flushes cleanly', async () => {
+  for (let i = 1; i <= 5; i++) {
+    enqueueJobPersist({
+      job_id: `async_job_${i}`,
+      kind: 'exec',
+      status: 'running',
+      started_at_ms: i * 100,
+    });
+  }
+  enqueueJobPersist({
+    job_id: 'async_job_3',
+    kind: 'exec',
+    status: 'completed',
+    started_at_ms: 300,
+    finished_at_ms: 350,
+    last_message: 'latest wins',
+  });
+  await flushPendingLedgerWrites();
+
+  const index = loadJobIndex();
+  assert.equal(index.length, 5);
+  assert.equal(loadJobDetail('async_job_3')?.status, 'completed');
+  assert.equal(loadJobDetail('async_job_3')?.last_message, 'latest wins');
+});
+
+test('summarizeCommands keeps failed commands when truncating and runVerifyCommand captures exit status', async () => {
+  const transcript = [
+    { kind: 'command', command: 'echo fail-early', exit_code: 1 },
+    ...Array.from({ length: 25 }, (_, i) => ({ kind: 'command', command: `echo ok-${i}`, exit_code: 0 })),
+  ];
+  const summary = summarizeCommands(transcript, 10);
+  assert.equal(summary.length, 10);
+  assert.equal(summary[0].command, 'echo fail-early');
+  assert.equal(summary[0].failed, true);
+
+  const okRes = await runVerifyCommand('node -e "console.log(\'VERIFY_OK\')"', anchor, { timeoutSeconds: 15 });
+  assert.equal(okRes.passed, true);
+  assert.equal(okRes.exit_code, 0);
+  assert.ok(okRes.stdout_tail.includes('VERIFY_OK'));
+
+  const failRes = await runVerifyCommand('node -e "console.error(\'BOOM\'); process.exit(2)"', anchor, { timeoutSeconds: 15 });
+  assert.equal(failRes.passed, false);
+  assert.equal(failRes.exit_code, 2);
+  assert.ok(failRes.stderr_tail.includes('BOOM'));
+});
+
+test('strict output schemas, parsing and issue formatting work cleanly', () => {
+  for (const name of ['review_verdict', 'audit_report']) {
+    const resolved = resolveOutputSchema(name);
+    assert.equal(resolved.name, name);
+    assert.equal(resolved.schema.additionalProperties, false);
+    assert.deepEqual(
+      [...resolved.schema.required].sort(),
+      Object.keys(resolved.schema.properties).sort()
+    );
+  }
+  assert.throws(() => resolveOutputSchema('nonexistent_schema'), /Unknown output_schema/);
+  assert.deepEqual(parseStructuredOutput('```json\n{"verdict":"PASS"}\n```'), {
+    ok: true,
+    data: { verdict: 'PASS' },
+  });
+  assert.equal(parseStructuredOutput('plain text').ok, false);
+
+  const formatted = formatBlockingIssuesForPrompt({
+    summary: 'Found 1 critical bug',
+    blocking_issues: [
+      {
+        id: 'B1',
+        severity: 'P0',
+        file: 'src/store.mjs',
+        symbol: 'commit()',
+        description: 'ABA race',
+        repro_evidence: 'test A1 failed',
+        fix_hint: 'use monotonic version',
+      },
+    ],
+  });
+  assert.ok(formatted.includes('[P0] B1'));
+  assert.ok(formatted.includes('src/store.mjs :: commit()'));
+  assert.ok(formatted.includes('use monotonic version'));
+});
+
+test('workbook v3 event-driven DAG starts fast-branch downstream before slow unrelated branch finishes', async () => {
+  const timeline = [];
+  const { deps } = createMockJobDeps({
+    A1: async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      timeline.push('A1-done');
+      return { last_message: 'A1 ok' };
+    },
+    A2: async () => {
+      timeline.push('A2-start');
+      await new Promise((r) => setTimeout(r, 15));
+      timeline.push('A2-done');
+      return { last_message: 'A2 ok' };
+    },
+    B1: async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      timeline.push('B1-done');
+      return { last_message: 'B1 ok' };
+    },
+  });
+  const engine = createWorkbookEngine(deps);
+
+  const summary = await engine.startWorkbook({
+    title: 'Event-Driven DAG',
+    cwd: anchor,
+    mode: 'custom',
+    wait_seconds: 10,
+    steps: [
+      { id: 'a1', title: 'A1', role: 'implement', prompt: 'run A1' },
+      { id: 'a2', title: 'A2', role: 'implement', depends_on: ['a1'], prompt: 'run A2' },
+      { id: 'b1', title: 'B1', role: 'audit', prompt: 'run B1' },
+    ],
+  });
+
+  assert.equal(summary.status, 'completed');
+  assert.ok(
+    timeline.indexOf('A2-done') < timeline.indexOf('B1-done'),
+    `Expected A2 to finish before B1 finished, got order: ${timeline.join(' -> ')}`
+  );
+});
+
+test('workbook v3 deterministic verify_cmd gate intercepts failure and auto-fixes before invoking reviewer', async () => {
+  let verifyAttempt = 0;
+  const { deps, calls } = createMockJobDeps({
+    '01 · 核心实现与自测': () => ({ last_message: 'Initial code written', changed_files: ['src/x.mjs'] }),
+    '01c · 测试失败快速修复': (params) => {
+      assert.ok(params.prompt.includes('FAIL'), 'autofix must receive failed gate output');
+      return { last_message: 'Fixed failing test' };
+    },
+    '02 · 跨模型对抗审查': (params) => {
+      assert.equal(params.output_schema, 'review_verdict');
+      assert.ok(params.prompt.includes('src/x.mjs'), 'reviewer must receive objective changed_files');
+      assert.ok(params.prompt.includes('PASS'), 'reviewer must receive post-autofix gate pass');
+      return {
+        last_message: JSON.stringify({
+          verdict: 'PASS',
+          summary: 'Clean after autofix',
+          blocking_issues: [],
+          non_blocking_notes: [],
+          verification_commands: ['npm test'],
+        }),
+        structured_output: {
+          verdict: 'PASS',
+          summary: 'Clean after autofix',
+          blocking_issues: [],
+          non_blocking_notes: [],
+          verification_commands: ['npm test'],
+        },
+      };
+    },
+    runVerifyCommand: async (cmd) => {
+      verifyAttempt += 1;
+      if (verifyAttempt === 1) {
+        return {
+          command: cmd,
+          passed: false,
+          exit_code: 1,
+          timed_out: false,
+          elapsed_sec: 0.1,
+          stdout_tail: '',
+          stderr_tail: 'AssertionError: expected 1 to equal 2',
+        };
+      }
+      return {
+        command: cmd,
+        passed: true,
+        exit_code: 0,
+        timed_out: false,
+        elapsed_sec: 0.1,
+        stdout_tail: '10/10 passing',
+        stderr_tail: '',
+      };
+    },
+  });
+  const engine = createWorkbookEngine(deps);
+
+  const summary = await engine.startWorkbook({
+    title: 'Gated Feature',
+    goal: 'Implement feature with test gate',
+    cwd: anchor,
+    mode: 'implement_review_loop',
+    verify_cmd: 'npm test',
+    wait_seconds: 10,
+  });
+
+  assert.equal(summary.status, 'completed');
+  assert.equal(verifyAttempt, 2);
+  // Calls: step-1 (exec) -> autofix-1 (resume) -> step-2 (exec review)
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].kind, 'resume');
+  assert.equal(calls[1].params.session_id, calls[0].sessionId);
+  const reviewStep = summary.steps.find((s) => s.id === 'step-2');
+  assert.equal(reviewStep.verdict, 'PASS');
+});
+
+test('workbook v3 expands round 2 rework and marks needs_attention when max_rework_rounds exhausted', async () => {
+  const failingIssue = {
+    id: 'P0-1',
+    severity: 'P0',
+    file: 'src/core.mjs',
+    symbol: 'lock()',
+    description: 'Deadlock remains',
+    repro_evidence: 'hangs on re-entry',
+    fix_hint: 'release before callback',
+  };
+  const reworkPayload = {
+    verdict: 'REWORK',
+    summary: 'Still broken',
+    blocking_issues: [failingIssue],
+    non_blocking_notes: [],
+    verification_commands: [],
+  };
+
+  const { deps, calls } = createMockJobDeps({
+    '01 · 核心实现与自测': () => ({ last_message: 'v1 done' }),
+    '02 · 跨模型对抗审查': () => ({ last_message: JSON.stringify(reworkPayload), structured_output: reworkPayload }),
+    '03 · 原会话定点返工': () => ({ last_message: 'r1 fix attempt' }),
+    '04 · 复核验收': () => ({ last_message: JSON.stringify(reworkPayload), structured_output: reworkPayload }),
+    '05 · 第 2 轮原会话返工': (params) => {
+      assert.ok(params.prompt.includes('Deadlock remains'));
+      return { last_message: 'r2 fix attempt' };
+    },
+    '06 · 第 2 轮复核验收': () => ({ last_message: JSON.stringify(reworkPayload), structured_output: reworkPayload }),
+  });
+
+  const engine = createWorkbookEngine(deps);
+  const summary = await engine.startWorkbook({
+    title: 'Stubborn Bug',
+    goal: 'Fix lock deadlock',
+    cwd: anchor,
+    mode: 'implement_review_loop',
+    max_rework_rounds: 2,
+    wait_seconds: 10,
+  });
+
+  assert.equal(summary.status, 'needs_attention');
+  assert.equal(summary.rework_rounds_used, 2);
+  assert.equal(summary.final_verdict, 'REWORK');
+  assert.equal(summary.remaining_issues.length, 1);
+  assert.equal(summary.remaining_issues[0].id, 'P0-1');
+  assert.equal(calls.length, 6);
+  assert.equal(calls[4].kind, 'resume');
+  assert.equal(calls[4].params.session_id, calls[0].sessionId);
+});
+
+test('workbook v3 pauses at approval_gate, supports wait_mode=step, and injects approval note on continue', async () => {
+  let reworkPromptSeen = '';
+  const { deps } = createMockJobDeps({
+    '01 · 核心实现与自测': () => ({ last_message: 'done' }),
+    '02 · 跨模型对抗审查': () => ({ last_message: 'Issue X\nVERDICT: REWORK' }),
+    '03 · 原会话定点返工': (params) => {
+      reworkPromptSeen = params.prompt;
+      return { last_message: 'fixed with note' };
+    },
+    '04 · 复核验收': () => ({ last_message: 'All good\nVERDICT: PASS' }),
+  });
+
+  const engine = createWorkbookEngine(deps);
+  const started = await engine.startWorkbook({
+    title: 'Approval Gated WB',
+    goal: 'Test human gate',
+    cwd: anchor,
+    mode: 'implement_review_loop',
+    approval_gate: 'before_rework',
+    wait_seconds: 0,
+  });
+
+  // Poll with step-level wakeup until it pauses at waiting_approval
+  let snap = started;
+  for (let i = 0; i < 10 && snap.status === 'running'; i++) {
+    snap = await engine.getWorkbookStatus({
+      workbook_id: started.workbook_id,
+      wait_seconds: 2,
+      wait_mode: 'step',
+      since_revision: snap.revision,
+    });
+  }
+
+  assert.equal(snap.status, 'waiting_approval');
+  assert.equal(snap.waiting_step.id, 'step-3');
+
+  const resumed = await engine.approveWorkbook({
+    workbook_id: started.workbook_id,
+    decision: 'continue',
+    note: 'Please preserve public API signature',
+    wait_seconds: 10,
+    wait_mode: 'done',
+  });
+
+  assert.equal(resumed.status, 'completed');
+  assert.ok(reworkPromptSeen.includes('Please preserve public API signature'));
+});
+
+test('workbook v3 custom DAG supports fork_from_step inheriting parent session_id', async () => {
+  const { deps, calls } = createMockJobDeps({
+    '01 · 仓库侦察': () => ({ last_message: 'Scouted repo map' }),
+    '02 · 分叉支线 A': () => ({ last_message: 'Branch A done' }),
+    '03 · 分叉支线 B': () => ({ last_message: 'Branch B done' }),
+  });
+  const engine = createWorkbookEngine(deps);
+
+  const summary = await engine.startWorkbook({
+    title: 'Warm Fork DAG',
+    cwd: anchor,
+    mode: 'custom',
+    wait_seconds: 10,
+    steps: [
+      { id: 'scout', title: '01 · 仓库侦察', role: 'audit', prompt: 'scout repo' },
+      { id: 'branch-a', title: '02 · 分叉支线 A', role: 'implement', depends_on: ['scout'], fork_from_step: 'scout', prompt: 'do A' },
+      { id: 'branch-b', title: '03 · 分叉支线 B', role: 'implement', depends_on: ['scout'], fork_from_step: 'scout', prompt: 'do B' },
+    ],
+  });
+
+  assert.equal(summary.status, 'completed');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].kind, 'exec');
+  assert.equal(calls[1].kind, 'fork');
+  assert.equal(calls[2].kind, 'fork');
+  assert.equal(calls[1].params.session_id, calls[0].sessionId);
+  assert.equal(calls[2].params.session_id, calls[0].sessionId);
+});
+
+test('workbook v3 dynamically resolves default implement/review models from routing.json', async () => {
+  updateRoutingSettings({
+    presets: {
+      deep: { model: 'custom-impl-model', reasoning_effort: 'high' },
+      fast: { model: 'custom-review-model', reasoning_effort: 'low' },
+    },
+  });
+  const { deps, calls } = createMockJobDeps({
+    '01 · 核心实现与自测': () => ({ last_message: 'ok' }),
+    '02 · 跨模型对抗审查': () => ({ last_message: 'VERDICT: PASS' }),
+  });
+  const engine = createWorkbookEngine(deps);
+
+  const summary = await engine.startWorkbook({
+    title: 'Dynamic Routing WB',
+    goal: 'Check model resolution',
+    cwd: anchor,
+    mode: 'implement_review_loop',
+    wait_seconds: 10,
+  });
+
+  assert.equal(summary.status, 'completed');
+  assert.equal(calls[0].params.model, 'custom-impl-model');
+  assert.equal(calls[1].params.model, 'custom-review-model');
 });

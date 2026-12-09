@@ -95,11 +95,11 @@ async function main() {
     const initRes = await client.request('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'mcp-app-test', version: '2.2.0' },
+      clientInfo: { name: 'mcp-app-test', version: '3.0.0' },
     });
     assert.ok(initRes.capabilities?.tools, 'missing tools capability');
     assert.ok(initRes.capabilities?.resources, 'missing resources capability');
-    assert.equal(initRes.serverInfo?.version, '2.2.0');
+    assert.equal(initRes.serverInfo?.version, '3.0.0');
     client.notify('notifications/initialized', {});
     console.log('   PASS initialize:', JSON.stringify(initRes.capabilities));
 
@@ -121,13 +121,16 @@ async function main() {
       'codex_app_cancel_job',
       'codex_app_workbook_detail',
       'codex_app_cancel_workbook',
+      'codex_app_workbook_decision',
     ]) {
       const t = toolsByName.get(appToolName);
       assert.ok(t, `missing app-only tool ${appToolName}`);
       assert.deepEqual(t._meta?.ui?.visibility, ['app']);
     }
-    assert.ok(toolsByName.has('codex_workbook'), 'missing codex_workbook tool');
-    console.log('   PASS tools/list metadata, codex_workbook & 6 app-only tools');
+    for (const modelToolName of ['codex_workbook', 'codex_fork', 'codex_steer', 'codex_logs', 'codex_review']) {
+      assert.ok(toolsByName.has(modelToolName), `missing v3 model tool ${modelToolName}`);
+    }
+    console.log('   PASS tools/list metadata, v3 model tools & 7 app-only tools');
 
     console.log('3. Checking resources/list & resources/read...');
     const resList = await client.request('resources/list', {});
@@ -161,6 +164,7 @@ async function main() {
         sandbox: 'read-only',
         model: 'gpt-6.2-sol',
         reasoning_effort: 'low',
+        verify_cmd: 'node -e "console.log(\'VERIFY_GATE_OK\')"',
         wait_seconds: 90,
         prompt: 'Reply with exactly: MCP_APP_CLI_OK',
       },
@@ -168,6 +172,15 @@ async function main() {
     assert.equal(runRaw.isError, false);
     const runRes = JSON.parse(runRaw.content[0].text);
     assert.equal(runRes.status, 'completed', `codex_run failed: ${JSON.stringify(runRes)}`);
+    assert.equal(runRes.verify_result?.passed, true, 'missing passing verify_result');
+
+    const logsRaw = await client.request('tools/call', {
+      name: 'codex_logs',
+      arguments: { job_id: runRes.job_id, source: 'terminal', offset: 0, limit: 10 },
+    });
+    assert.equal(logsRaw.isError, false);
+    const logsRes = JSON.parse(logsRaw.content[0].text);
+    assert.ok(logsRes.total > 0 && Array.isArray(logsRes.items), 'codex_logs pagination failed');
 
     const detailRaw = await client.request('tools/call', {
       name: 'codex_app_job_detail',

@@ -6,7 +6,17 @@ import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { getCodexInfo, resolveCodexBinary } from './codex-locator.mjs';
 import {
+  captureGitBaseline,
+  collectGitEvidence,
+  runVerifyCommand,
+  summarizeCommands,
+} from './evidence.mjs';
+import {
+  buildJobSummary,
+  enqueueJobPersist,
   ensureLedgerDirs,
+  flushPendingLedgerWritesSync,
+  formatPersistedJobSnapshot,
   getAnchorDir,
   loadJobDetail,
   loadJobIndex,
@@ -14,6 +24,11 @@ import {
   saveJobRecord,
 } from './ledger.mjs';
 import { getModelsCatalog, getRoutingSettings, resolveEffectiveModelConfig } from './models-catalog.mjs';
+import {
+  parseStructuredOutput,
+  resolveOutputSchema,
+  writeTempSchemaFile,
+} from './schemas.mjs';
 
 const MAX_FINISHED_JOBS = 50;
 const MAX_RECENT_EVENTS = 40;
@@ -22,12 +37,30 @@ const MAX_EVENT_LEN = 300;
 const MAX_TERMINAL_LINES = 600;
 const MAX_TRANSCRIPT_ITEMS = 300;
 const LEDGER_THROTTLE_MS = 1000;
+const DEFAULT_MAX_CONCURRENCY = 4;
+const DEFAULT_MAX_DURATION_SECONDS = 900;
+const DEFAULT_IDLE_TIMEOUT_SECONDS = 300;
+const WATCHDOG_INTERVAL_MS = 2000;
 
 const jobs = new Map();
+const pendingQueue = [];
+let activeRunningCount = 0;
 
 // Initialize persistent ledger and recover any stale running entries from previous crashes/restarts.
 ensureLedgerDirs();
 markStaleRunningJobsInterrupted(new Set());
+
+function getMaxConcurrency() {
+  const raw = Number(process.env.CODEX_MAX_CONCURRENCY);
+  if (Number.isFinite(raw) && raw >= 1 && raw <= 32) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_MAX_CONCURRENCY;
+}
+
+function getDefaultUseAnchorProject() {
+  return String(process.env.CODEX_DEFAULT_ANCHOR_CWD || '').trim().toLowerCase() === 'true';
+}
 
 function getTempDir() {
   const configured = process.env.CODEX_TEMP_DIR?.trim();
@@ -48,6 +81,14 @@ function defaultTaskNameFromPrompt(prompt, fallback) {
   const clean = String(prompt ?? '').replace(/\s+/g, ' ').trim();
   if (!clean) return fallback;
   return clean.length > 36 ? `${clean.slice(0, 33)}...` : clean;
+}
+
+function clampTimeoutSeconds(val, fallback, { min = 10, max = 3600 } = {}) {
+  if (val === undefined || val === null) return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  if (num <= 0) return 0; // 0 disables watchdog
+  return Math.min(Math.max(num, min), max);
 }
 
 function pushRing(arr, item, maxLen) {
@@ -77,14 +118,44 @@ function formatCliArgsPreview(args) {
   const out = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '-o' && i + 1 < args.length) {
-      out.push('-o', path.basename(args[i + 1]));
+    if ((a === '-o' || a === '--output-schema') && i + 1 < args.length) {
+      out.push(a, path.basename(args[i + 1]));
       i++;
       continue;
     }
     out.push(/\s/.test(a) ? `"${a}"` : a);
   }
   return out.join(' ');
+}
+
+function formatContextPackHeader(contextPack) {
+  if (!contextPack || typeof contextPack !== 'object') return '';
+  const lines = ['[Task Contract / Context Pack]'];
+  if (Array.isArray(contextPack.files) && contextPack.files.length > 0) {
+    lines.push('- Key Files / Scope:');
+    for (const f of contextPack.files.slice(0, 40)) {
+      lines.push(`  - ${String(f)}`);
+    }
+  }
+  if (Array.isArray(contextPack.invariants) && contextPack.invariants.length > 0) {
+    lines.push('- Hard Invariants:');
+    for (const inv of contextPack.invariants.slice(0, 20)) {
+      lines.push(`  - ${String(inv)}`);
+    }
+  }
+  if (Array.isArray(contextPack.forbidden_paths) && contextPack.forbidden_paths.length > 0) {
+    lines.push('- Forbidden Paths (DO NOT MODIFY):');
+    for (const fp of contextPack.forbidden_paths.slice(0, 20)) {
+      lines.push(`  - ${String(fp)}`);
+    }
+  }
+  if (contextPack.verify_cmd) {
+    lines.push(`- Expected Verification Command: \`${String(contextPack.verify_cmd)}\``);
+  }
+  if (contextPack.notes) {
+    lines.push(`- Notes: ${String(contextPack.notes)}`);
+  }
+  return lines.length > 1 ? lines.join('\n') : '';
 }
 
 function appendJsonTerminalLines(job, event) {
@@ -248,11 +319,16 @@ function appendJsonTranscriptItem(job, event) {
     }
 
     if (itemType === 'file_change') {
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      for (const ch of changes) {
+        const p = ch?.path || ch?.file;
+        if (p) job.recordedFileChanges.push(p);
+      }
       pushRing(
         job.transcriptItems,
         {
           kind: 'file_change',
-          changes: Array.isArray(item.changes) ? item.changes : [],
+          changes,
         },
         MAX_TRANSCRIPT_ITEMS
       );
@@ -332,7 +408,7 @@ function validateNonEmptyString(val, fieldName) {
 function pruneFinishedJobs() {
   const finished = [];
   for (const job of jobs.values()) {
-    if (job.status !== 'running') {
+    if (job.status !== 'running' && job.status !== 'queued') {
       finished.push(job);
     }
   }
@@ -395,6 +471,7 @@ function buildLedgerRecord(job) {
     task_name: job.taskName,
     status: job.status,
     session_id: job.sessionId,
+    parent_session_id: job.parentSessionId || null,
     model: job.model,
     reasoning_effort: job.reasoningEffort,
     preset: job.preset,
@@ -404,12 +481,20 @@ function buildLedgerRecord(job) {
     anchor_cwd: job.anchorCwd,
     use_anchor_project: job.useAnchorProject,
     prompt: job.prompt,
+    output_schema: job.outputSchemaName || null,
+    verify_cmd: job.verifyCmd || null,
     started_at_ms: job.startedAt,
+    spawned_at_ms: job.spawnedAt,
     finished_at_ms: job.finishedAt,
     elapsed_sec: elapsedSec,
     exit_code: job.exitCode,
     signal: job.signal,
     usage: job.usage,
+    changed_files: [...job.changedFiles],
+    git_diff_stat: job.gitDiffStat || '',
+    commands_summary: job.commandsSummary.map((c) => ({ ...c })),
+    verify_result: job.verifyResult || null,
+    structured_output: job.structuredOutput || null,
     recent_events: [...job.recentEvents],
     stderr_tail: [...job.stderrTail],
     terminal_lines: [...job.terminalLines],
@@ -419,149 +504,125 @@ function buildLedgerRecord(job) {
   };
 }
 
-function persistJob(job, { force = false } = {}) {
+function persistJob(job, { force = false, sync = false } = {}) {
   const now = Date.now();
-  if (!force && now - job.lastLedgerFlushAt < LEDGER_THROTTLE_MS) {
+  if (!force && !sync && now - job.lastLedgerFlushAt < LEDGER_THROTTLE_MS) {
     return;
   }
   job.lastLedgerFlushAt = now;
+  const record = buildLedgerRecord(job);
   try {
-    saveJobRecord(buildLedgerRecord(job));
+    if (sync) {
+      saveJobRecord(record);
+    } else {
+      enqueueJobPersist(record, { immediate: force });
+    }
   } catch (err) {
     process.stderr.write(`[codex-executor] Failed to persist job ${job.id}: ${err.message}\n`);
   }
 }
 
 function formatJobSnapshot(job) {
-  const endMs = job.finishedAt ?? Date.now();
-  const elapsedSec = Number(((endMs - job.startedAt) / 1000).toFixed(2));
-
-  const snapshot = {
-    status: job.status,
-    job_id: job.id,
-    kind: job.kind,
-    group: job.group,
-    task_name: job.taskName,
-    session_id: job.sessionId,
-    model: job.model,
-    reasoning_effort: job.reasoningEffort,
-    preset: job.preset,
-    cwd: job.targetCwd,
-    anchor_cwd: job.anchorCwd,
-    use_anchor_project: job.useAnchorProject,
-    elapsed_sec: elapsedSec,
-    recent_events: [...job.recentEvents],
-  };
-
-  if (job.status === 'running') {
-    if (job.stderrTail.length > 0) {
-      snapshot.stderr_tail = [...job.stderrTail];
-    }
-    snapshot.hint =
-      'Job is still running. Call codex_status or codex_group_status to wait for completion.';
-    return snapshot;
-  }
-
-  snapshot.exit_code = job.exitCode;
-  snapshot.last_message = job.lastMessage;
-  snapshot.usage = job.usage;
-  if (job.stderrTail.length > 0) {
-    snapshot.stderr_tail = [...job.stderrTail];
-  }
-  if (job.error) {
-    snapshot.error = job.error;
-  }
-  return snapshot;
+  return formatPersistedJobSnapshot(buildLedgerRecord(job));
 }
 
-function createJob({
-  kind,
-  group,
-  taskName,
-  model,
-  reasoningEffort,
-  preset,
-  sandbox,
-  args,
-  spawnCwd,
-  targetCwd,
-  anchorCwd,
-  useAnchorProject,
-  prompt,
-  stdinText,
-  outputFile,
-  codexBin,
-}) {
-  ensureTempDir();
-  const jobId = `codex_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+function cleanupTempFile(filePath) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignore cleanup failure
+  }
+}
 
-  let resolveDone;
-  const donePromise = new Promise((resolve) => {
-    resolveDone = resolve;
-  });
+function terminateProcessTree(child) {
+  const pid = child?.pid;
+  if (pid && process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    child?.kill();
+  } catch {
+    // ignore
+  }
+}
 
-  const job = {
-    id: jobId,
-    kind,
-    group: group || '默认任务组',
-    taskName: taskName || jobId,
-    model: model || null,
-    reasoningEffort: reasoningEffort || null,
-    preset: preset || null,
-    sandbox: sandbox || null,
-    cwd: spawnCwd,
-    targetCwd: targetCwd || spawnCwd,
-    anchorCwd: anchorCwd || null,
-    useAnchorProject: Boolean(useAnchorProject),
-    prompt: prompt || '',
-    args,
-    outputFile,
-    status: 'running',
-    sessionId: null,
-    startedAt: Date.now(),
-    finishedAt: null,
-    exitCode: null,
-    signal: null,
-    error: null,
-    cancelRequested: false,
-    lastAgentMessage: '',
-    lastMessage: '',
-    usage: null,
-    recentEvents: [],
-    nonJsonStdout: [],
-    stderrTail: [],
-    terminalLines: [],
-    transcriptItems: [],
-    lastLedgerFlushAt: 0,
-    child: null,
-    donePromise,
-  };
+function drainQueue() {
+  const limit = getMaxConcurrency();
+  while (activeRunningCount < limit && pendingQueue.length > 0) {
+    const nextJob = pendingQueue.shift();
+    if (!nextJob || nextJob.cancelRequested || nextJob.status !== 'queued') {
+      continue;
+    }
+    launchJobProcess(nextJob);
+  }
+}
 
-  pushTerminalLine(job, 'cmd', `$ codex ${formatCliArgsPreview(args)}`);
+function launchJobProcess(job) {
+  if (job.cancelRequested) {
+    return;
+  }
+
+  activeRunningCount += 1;
+  job.status = 'running';
+  job.spawnedAt = Date.now();
+  job.lastActivityAt = job.spawnedAt;
+
+  if (job.sandbox !== 'read-only') {
+    job.gitBaseline = captureGitBaseline(job.targetCwd);
+  }
+
+  pushTerminalLine(job, 'cmd', `$ codex ${formatCliArgsPreview(job.args)}`);
   pushTerminalLine(
     job,
     'info',
     `[GROUP] ${job.group} | [TASK] ${job.taskName} | [MODEL] ${job.model || 'default'} (${job.reasoningEffort || 'default'}) | [TARGET] ${job.targetCwd}`
   );
-
-  jobs.set(jobId, job);
   persistJob(job, { force: true });
 
-  const child = spawn(codexBin, args, {
-    cwd: spawnCwd,
+  const child = spawn(job.codexBin, job.args, {
+    cwd: job.cwd,
     env: process.env,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   job.child = child;
 
-  if (typeof stdinText === 'string' && stdinText.length > 0) {
-    child.stdin.write(stdinText, 'utf8');
+  if (typeof job.stdinText === 'string' && job.stdinText.length > 0) {
+    child.stdin.write(job.stdinText, 'utf8');
   }
   child.stdin.end();
 
+  // Watchdog checking max_duration_seconds and idle_timeout_seconds
+  if (job.maxDurationSeconds > 0 || job.idleTimeoutSeconds > 0) {
+    job.watchdogTimer = setInterval(() => {
+      if (job.status !== 'running' || job.cancelRequested || job.timeoutReason) return;
+      const now = Date.now();
+      if (job.maxDurationSeconds > 0 && now - job.spawnedAt >= job.maxDurationSeconds * 1000) {
+        job.timeoutReason = `Job exceeded max_duration_seconds (${job.maxDurationSeconds}s)`;
+        pushTerminalLine(job, 'error', `[TIMEOUT] ${job.timeoutReason}`);
+        terminateProcessTree(job.child);
+        return;
+      }
+      if (job.idleTimeoutSeconds > 0 && now - job.lastActivityAt >= job.idleTimeoutSeconds * 1000) {
+        job.timeoutReason = `Job produced no output for idle_timeout_seconds (${job.idleTimeoutSeconds}s)`;
+        pushTerminalLine(job, 'error', `[IDLE TIMEOUT] ${job.timeoutReason}`);
+        terminateProcessTree(job.child);
+      }
+    }, WATCHDOG_INTERVAL_MS);
+    job.watchdogTimer.unref?.();
+  }
+
   const stdoutRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   stdoutRl.on('line', (line) => {
+    job.lastActivityAt = Date.now();
     const trimmed = line.trim();
     if (!trimmed) return;
 
@@ -604,6 +665,7 @@ function createJob({
 
   const stderrRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
   stderrRl.on('line', (line) => {
+    job.lastActivityAt = Date.now();
     if (line.trim()) {
       pushRing(job.stderrTail, truncateText(line, 500), MAX_TAIL_LINES);
       pushTerminalLine(job, 'stderr', `[STDERR] ${line}`);
@@ -612,9 +674,14 @@ function createJob({
   });
 
   let finalized = false;
-  function finalize({ code = null, signal = null, err = null }) {
+  async function finalize({ code = null, signal = null, err = null }) {
     if (finalized) return;
     finalized = true;
+
+    if (job.watchdogTimer) {
+      clearInterval(job.watchdogTimer);
+      job.watchdogTimer = null;
+    }
 
     try {
       stdoutRl.close();
@@ -632,14 +699,9 @@ function createJob({
       } catch {
         // ignore read failure
       }
-      try {
-        if (fs.existsSync(job.outputFile)) {
-          fs.unlinkSync(job.outputFile);
-        }
-      } catch {
-        // ignore cleanup failure
-      }
+      cleanupTempFile(job.outputFile);
     }
+    cleanupTempFile(job.schemaFile);
 
     if (fileMessage) {
       job.lastMessage = fileMessage;
@@ -651,17 +713,83 @@ function createJob({
       job.lastMessage = '';
     }
 
-    job.finishedAt = Date.now();
+    // Parse structured JSON output if --output-schema was requested
+    if (job.outputSchemaName && job.lastMessage) {
+      const parsed = parseStructuredOutput(job.lastMessage);
+      if (parsed.ok) {
+        job.structuredOutput = parsed.data;
+      }
+    }
+
+    // Collect objective command & file evidence
+    job.commandsSummary = summarizeCommands(job.transcriptItems);
+    if (job.sandbox !== 'read-only' || job.recordedFileChanges.length > 0) {
+      const ev = collectGitEvidence(job.targetCwd, job.gitBaseline, job.recordedFileChanges);
+      job.changedFiles = ev.changed_files;
+      job.gitDiffStat = ev.git_diff_stat;
+    }
+
     job.exitCode = code;
     job.signal = signal;
 
-    if (err) {
+    if (job.timeoutReason) {
+      job.error = job.timeoutReason;
+    } else if (err) {
       job.error = err.message || String(err);
     }
 
+    const cliSucceeded = !job.cancelRequested && !job.timeoutReason && !err && code === 0;
+
+    // Optional deterministic post-run verification command (0 LLM tokens)
+    if (cliSucceeded && job.verifyCmd) {
+      pushTerminalLine(job, 'cmd', `[VERIFY] $ ${job.verifyCmd}`);
+      persistJob(job, { force: true });
+      try {
+        const vr = await runVerifyCommand(job.verifyCmd, job.targetCwd, {
+          timeoutSeconds: job.verifyTimeoutSeconds,
+        });
+        job.verifyResult = vr;
+        pushRing(
+          job.transcriptItems,
+          {
+            kind: 'verify',
+            command: vr.command,
+            passed: vr.passed,
+            exit_code: vr.exit_code,
+            timed_out: vr.timed_out,
+            elapsed_sec: vr.elapsed_sec,
+            output: [vr.stdout_tail, vr.stderr_tail].filter(Boolean).join('\n'),
+          },
+          MAX_TRANSCRIPT_ITEMS
+        );
+        pushTerminalLine(
+          job,
+          vr.passed ? 'done' : 'error',
+          `[VERIFY ${vr.passed ? 'PASS' : 'FAIL'}] exit=${vr.exit_code ?? 'timeout'} elapsed=${vr.elapsed_sec}s`
+        );
+        pushRing(
+          job.recentEvents,
+          `verify.${vr.passed ? 'passed' : 'failed'} (${vr.elapsed_sec}s): ${truncateText(vr.command, 120)}`,
+          MAX_RECENT_EVENTS
+        );
+      } catch (vErr) {
+        job.verifyResult = {
+          command: job.verifyCmd,
+          passed: false,
+          exit_code: null,
+          timed_out: false,
+          elapsed_sec: 0,
+          stdout_tail: '',
+          stderr_tail: vErr.message || String(vErr),
+        };
+      }
+    }
+
+    job.finishedAt = Date.now();
+
     if (job.cancelRequested) {
       job.status = 'cancelled';
-    } else if (!err && code === 0) {
+    } else if (cliSucceeded) {
       job.status = 'completed';
     } else {
       job.status = 'failed';
@@ -677,9 +805,11 @@ function createJob({
       `[FINISHED] status=${job.status} exit=${code ?? 'null'} elapsed=${elapsedSec}s`
     );
 
-    persistJob(job, { force: true });
+    activeRunningCount = Math.max(0, activeRunningCount - 1);
+    persistJob(job, { force: true, sync: true });
     pruneFinishedJobs();
-    resolveDone(job);
+    job.resolveDone(job);
+    drainQueue();
   }
 
   child.on('error', (err) => {
@@ -689,6 +819,113 @@ function createJob({
   child.on('close', (code, signal) => {
     finalize({ code, signal, err: null });
   });
+}
+
+function createJob({
+  kind,
+  group,
+  taskName,
+  model,
+  reasoningEffort,
+  preset,
+  sandbox,
+  args,
+  spawnCwd,
+  targetCwd,
+  anchorCwd,
+  useAnchorProject,
+  prompt,
+  stdinText,
+  outputFile,
+  schemaFile = null,
+  outputSchemaName = null,
+  parentSessionId = null,
+  verifyCmd = null,
+  verifyTimeoutSeconds = 120,
+  maxDurationSeconds = DEFAULT_MAX_DURATION_SECONDS,
+  idleTimeoutSeconds = DEFAULT_IDLE_TIMEOUT_SECONDS,
+  codexBin,
+}) {
+  ensureTempDir();
+  const jobId = `codex_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+
+  let resolveDone;
+  const donePromise = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const job = {
+    id: jobId,
+    kind,
+    group: group || '默认任务组',
+    taskName: taskName || jobId,
+    model: model || null,
+    reasoningEffort: reasoningEffort || null,
+    preset: preset || null,
+    sandbox: sandbox || null,
+    cwd: spawnCwd,
+    targetCwd: targetCwd || spawnCwd,
+    anchorCwd: anchorCwd || null,
+    useAnchorProject: Boolean(useAnchorProject),
+    prompt: prompt || '',
+    stdinText: stdinText || '',
+    args,
+    codexBin,
+    outputFile,
+    schemaFile,
+    outputSchemaName,
+    parentSessionId,
+    verifyCmd: verifyCmd ? String(verifyCmd).trim() : null,
+    verifyTimeoutSeconds,
+    maxDurationSeconds,
+    idleTimeoutSeconds,
+    status: 'queued',
+    sessionId: null,
+    startedAt: Date.now(),
+    spawnedAt: null,
+    lastActivityAt: Date.now(),
+    finishedAt: null,
+    exitCode: null,
+    signal: null,
+    error: null,
+    timeoutReason: null,
+    cancelRequested: false,
+    gitBaseline: null,
+    recordedFileChanges: [],
+    changedFiles: [],
+    gitDiffStat: '',
+    commandsSummary: [],
+    verifyResult: null,
+    structuredOutput: null,
+    lastAgentMessage: '',
+    lastMessage: '',
+    usage: null,
+    recentEvents: [],
+    nonJsonStdout: [],
+    stderrTail: [],
+    terminalLines: [],
+    transcriptItems: [],
+    lastLedgerFlushAt: 0,
+    watchdogTimer: null,
+    child: null,
+    donePromise,
+    resolveDone,
+  };
+
+  jobs.set(jobId, job);
+
+  if (activeRunningCount < getMaxConcurrency()) {
+    launchJobProcess(job);
+  } else {
+    pushTerminalLine(
+      job,
+      'info',
+      `[QUEUED] Waiting for concurrency slot (max=${getMaxConcurrency()}, active=${activeRunningCount})`
+    );
+    pushRing(job.recentEvents, `queued (active=${activeRunningCount}/${getMaxConcurrency()})`, MAX_RECENT_EVENTS);
+    pendingQueue.push(job);
+    persistJob(job, { force: true });
+  }
 
   return job;
 }
@@ -697,14 +934,14 @@ export async function waitForJob(jobId, waitSeconds = 120) {
   const job = jobs.get(jobId);
   if (!job) {
     const persisted = loadJobDetail(jobId);
-    if (persisted) return persisted;
+    if (persisted) return formatPersistedJobSnapshot(persisted);
     throw new Error(`Unknown job_id: ${jobId}`);
   }
 
   const rawWait = Number(waitSeconds);
   const clampedWait = Number.isFinite(rawWait) ? Math.min(Math.max(rawWait, 0), 600) : 120;
 
-  if (job.status !== 'running' || clampedWait <= 0) {
+  if ((job.status !== 'running' && job.status !== 'queued') || clampedWait <= 0) {
     return formatJobSnapshot(job);
   }
 
@@ -749,7 +986,12 @@ export async function startExec(params = {}) {
       : defaultTaskNameFromPrompt(prompt, 'codex-task');
 
   const worktree = params.worktree === true;
-  const useAnchorProject = worktree ? false : params.use_anchor_project !== false;
+  const useAnchorProject = worktree
+    ? false
+    : params.use_anchor_project !== undefined
+      ? Boolean(params.use_anchor_project)
+      : getDefaultUseAnchorProject();
+
   const anchorDir = getAnchorDir();
   if (useAnchorProject) {
     fs.mkdirSync(anchorDir, { recursive: true });
@@ -762,9 +1004,14 @@ export async function startExec(params = {}) {
     preset: params.preset,
   });
 
+  const resolvedSchema = resolveOutputSchema(params.output_schema);
   const { path: codexBin } = resolveCodexBinary();
   ensureTempDir();
-  const outputFile = path.join(getTempDir(), `out_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.txt`);
+  const tempToken = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const outputFile = path.join(getTempDir(), `out_${tempToken}.txt`);
+  const schemaFile = resolvedSchema
+    ? writeTempSchemaFile(getTempDir(), tempToken, resolvedSchema.schema)
+    : null;
 
   const args = [
     'exec',
@@ -784,6 +1031,9 @@ export async function startExec(params = {}) {
   }
   if (modelCfg.cliEffortArg) {
     args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
+  }
+  if (schemaFile) {
+    args.push('--output-schema', schemaFile);
   }
 
   const extraDirs = new Map();
@@ -820,19 +1070,30 @@ export async function startExec(params = {}) {
 
   args.push('-');
 
-  let stdinPrompt = prompt;
+  const promptParts = [];
   if (useAnchorProject && !sameAsAnchor) {
-    stdinPrompt = [
-      '[Antigravity Orchestrator Context]',
-      `- Task Group: ${group}`,
-      `- Task Name: ${taskName}`,
-      `- Anchor Workspace: ${spawnCwd}`,
-      `- Target Working Directory: ${targetCwd}`,
-      'Perform all file reads, edits, and verification commands inside the Target Working Directory above.',
-      '',
-      prompt,
-    ].join('\n');
+    promptParts.push(
+      [
+        '[Antigravity Orchestrator Context]',
+        `- Task Group: ${group}`,
+        `- Task Name: ${taskName}`,
+        `- Anchor Workspace: ${spawnCwd}`,
+        `- Target Working Directory: ${targetCwd}`,
+        'Perform all file reads, edits, and verification commands inside the Target Working Directory above.',
+      ].join('\n')
+    );
   }
+  const contractHeader = formatContextPackHeader(params.context_pack);
+  if (contractHeader) {
+    promptParts.push(contractHeader);
+  }
+  promptParts.push(prompt);
+  const stdinPrompt = promptParts.join('\n\n');
+
+  const effectiveVerifyCmd =
+    (typeof params.verify_cmd === 'string' && params.verify_cmd.trim()) ||
+    (typeof params.context_pack?.verify_cmd === 'string' && params.context_pack.verify_cmd.trim()) ||
+    null;
 
   const job = createJob({
     kind: 'exec',
@@ -850,6 +1111,12 @@ export async function startExec(params = {}) {
     prompt,
     stdinText: stdinPrompt,
     outputFile,
+    schemaFile,
+    outputSchemaName: resolvedSchema?.name || null,
+    verifyCmd: effectiveVerifyCmd,
+    verifyTimeoutSeconds: clampTimeoutSeconds(params.verify_timeout_seconds, 120, { min: 5, max: 600 }),
+    maxDurationSeconds: clampTimeoutSeconds(params.max_duration_seconds, DEFAULT_MAX_DURATION_SECONDS),
+    idleTimeoutSeconds: clampTimeoutSeconds(params.idle_timeout_seconds, DEFAULT_IDLE_TIMEOUT_SECONDS, { min: 15 }),
     codexBin,
   });
 
@@ -867,6 +1134,7 @@ function findSessionMetadata(sessionId) {
         target_cwd: job.targetCwd,
         anchor_cwd: job.anchorCwd,
         use_anchor_project: job.useAnchorProject,
+        sandbox: job.sandbox,
       };
     }
   }
@@ -885,10 +1153,12 @@ export async function startResume(params = {}) {
       ? prior.target_cwd
       : process.cwd();
 
-  const useAnchorProject =
-    params.use_anchor_project !== undefined
+  const worktree = params.worktree === true;
+  const useAnchorProject = worktree
+    ? false
+    : params.use_anchor_project !== undefined
       ? Boolean(params.use_anchor_project)
-      : prior?.use_anchor_project ?? true;
+      : prior?.use_anchor_project ?? getDefaultUseAnchorProject();
   const anchorDir = prior?.anchor_cwd || getAnchorDir();
   const spawnCwd = useAnchorProject && fs.existsSync(anchorDir) ? anchorDir : targetCwd;
 
@@ -915,11 +1185,16 @@ export async function startResume(params = {}) {
     preset: params.preset,
   });
 
+  const resolvedSchema = resolveOutputSchema(params.output_schema);
   const { path: codexBin } = resolveCodexBinary();
   ensureTempDir();
-  const outputFile = path.join(getTempDir(), `out_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.txt`);
+  const tempToken = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const outputFile = path.join(getTempDir(), `out_${tempToken}.txt`);
+  const schemaFile = resolvedSchema
+    ? writeTempSchemaFile(getTempDir(), tempToken, resolvedSchema.schema)
+    : null;
 
-  // IMPORTANT: `codex exec resume` does NOT support -s/--sandbox or -C/--cd.
+  // `codex exec resume` inherits original sandbox & cwd unless --worktree is specified.
   const args = [
     'exec',
     'resume',
@@ -936,8 +1211,23 @@ export async function startResume(params = {}) {
   if (modelCfg.cliEffortArg) {
     args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
   }
+  if (schemaFile) {
+    args.push('--output-schema', schemaFile);
+  }
+  if (Array.isArray(params.images)) {
+    for (const img of params.images) {
+      const imgPath = validateNonEmptyString(img, 'images item');
+      args.push('-i', path.resolve(imgPath));
+    }
+  }
+  if (worktree) {
+    args.push('--worktree');
+  }
   if (params.skip_git_repo_check !== false) {
     args.push('--skip-git-repo-check');
+  }
+  if (params.ephemeral === true) {
+    args.push('--ephemeral');
   }
 
   if (sessionId === 'last') {
@@ -962,7 +1252,7 @@ export async function startResume(params = {}) {
     model: modelCfg.effectiveModel,
     reasoningEffort: modelCfg.effectiveReasoningEffort,
     preset: modelCfg.presetUsed,
-    sandbox: null,
+    sandbox: prior?.sandbox || 'workspace-write',
     args,
     spawnCwd,
     targetCwd,
@@ -971,6 +1261,13 @@ export async function startResume(params = {}) {
     prompt,
     stdinText: stdinPrompt,
     outputFile,
+    schemaFile,
+    outputSchemaName: resolvedSchema?.name || null,
+    parentSessionId: sessionId !== 'last' ? sessionId : null,
+    verifyCmd: typeof params.verify_cmd === 'string' && params.verify_cmd.trim() ? params.verify_cmd.trim() : null,
+    verifyTimeoutSeconds: clampTimeoutSeconds(params.verify_timeout_seconds, 120, { min: 5, max: 600 }),
+    maxDurationSeconds: clampTimeoutSeconds(params.max_duration_seconds, DEFAULT_MAX_DURATION_SECONDS),
+    idleTimeoutSeconds: clampTimeoutSeconds(params.idle_timeout_seconds, DEFAULT_IDLE_TIMEOUT_SECONDS, { min: 15 }),
     codexBin,
   });
 
@@ -978,6 +1275,154 @@ export async function startResume(params = {}) {
   return waitForJob(job.id, waitSec);
 }
 
+/**
+ * Fork a warmed Codex session (`codex exec fork`) into a brand-new independent session,
+ * inheriting prior repo exploration and high-hit prompt cache.
+ */
+export async function startFork(params = {}) {
+  const sessionId = validateNonEmptyString(params.session_id, 'session_id').trim();
+  const prompt = validateNonEmptyString(params.prompt, 'prompt');
+
+  const prior = findSessionMetadata(sessionId);
+  const targetCwd = params.cwd
+    ? validateDirectory(params.cwd, 'cwd')
+    : prior?.target_cwd && fs.existsSync(prior.target_cwd)
+      ? prior.target_cwd
+      : process.cwd();
+
+  const worktree = params.worktree === true;
+  const useAnchorProject = worktree
+    ? false
+    : params.use_anchor_project !== undefined
+      ? Boolean(params.use_anchor_project)
+      : prior?.use_anchor_project ?? getDefaultUseAnchorProject();
+  const anchorDir = prior?.anchor_cwd || getAnchorDir();
+  const spawnCwd = useAnchorProject && fs.existsSync(anchorDir) ? anchorDir : targetCwd;
+
+  const group =
+    typeof params.group === 'string' && params.group.trim()
+      ? params.group.trim()
+      : prior?.group || '默认任务组';
+  const taskName =
+    typeof params.task_name === 'string' && params.task_name.trim()
+      ? params.task_name.trim()
+      : defaultTaskNameFromPrompt(prompt, 'codex-fork');
+
+  const approvalPolicy = params.approval_policy || 'never';
+  const allowedApprovals = new Set(['never', 'on-request']);
+  if (!allowedApprovals.has(approvalPolicy)) {
+    throw new Error(`Invalid approval_policy: ${approvalPolicy}`);
+  }
+
+  const sandbox = params.sandbox || prior?.sandbox || 'workspace-write';
+  const allowedSandboxes = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+  if (!allowedSandboxes.has(sandbox)) {
+    throw new Error(`Invalid sandbox mode: ${sandbox}`);
+  }
+
+  const modelCfg = resolveEffectiveModelConfig({
+    model: params.model,
+    reasoning_effort: params.reasoning_effort,
+    preset: params.preset,
+  });
+
+  const resolvedSchema = resolveOutputSchema(params.output_schema);
+  const { path: codexBin } = resolveCodexBinary();
+  ensureTempDir();
+  const tempToken = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const outputFile = path.join(getTempDir(), `out_${tempToken}.txt`);
+  const schemaFile = resolvedSchema
+    ? writeTempSchemaFile(getTempDir(), tempToken, resolvedSchema.schema)
+    : null;
+
+  const args = [
+    'exec',
+    'fork',
+    '--json',
+    '-c',
+    `approval_policy="${approvalPolicy}"`,
+    '-c',
+    `sandbox_mode="${sandbox}"`,
+    '-o',
+    outputFile,
+  ];
+
+  if (modelCfg.cliModelArg) {
+    args.push('-m', modelCfg.cliModelArg);
+  }
+  if (modelCfg.cliEffortArg) {
+    args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
+  }
+  if (schemaFile) {
+    args.push('--output-schema', schemaFile);
+  }
+  if (Array.isArray(params.images)) {
+    for (const img of params.images) {
+      const imgPath = validateNonEmptyString(img, 'images item');
+      args.push('-i', path.resolve(imgPath));
+    }
+  }
+  if (worktree) {
+    args.push('--worktree');
+  }
+  if (params.skip_git_repo_check !== false) {
+    args.push('--skip-git-repo-check');
+  }
+  if (params.ephemeral === true) {
+    args.push('--ephemeral');
+  }
+
+  args.push(sessionId, '-');
+
+  const promptParts = [];
+  if (
+    useAnchorProject &&
+    path.resolve(targetCwd).toLowerCase() !== path.resolve(spawnCwd).toLowerCase()
+  ) {
+    promptParts.push(`[Target Working Directory: ${targetCwd}]`);
+  }
+  const contractHeader = formatContextPackHeader(params.context_pack);
+  if (contractHeader) promptParts.push(contractHeader);
+  promptParts.push(prompt);
+
+  const effectiveVerifyCmd =
+    (typeof params.verify_cmd === 'string' && params.verify_cmd.trim()) ||
+    (typeof params.context_pack?.verify_cmd === 'string' && params.context_pack.verify_cmd.trim()) ||
+    null;
+
+  const job = createJob({
+    kind: 'fork',
+    group,
+    taskName,
+    model: modelCfg.effectiveModel,
+    reasoningEffort: modelCfg.effectiveReasoningEffort,
+    preset: modelCfg.presetUsed,
+    sandbox,
+    args,
+    spawnCwd,
+    targetCwd,
+    anchorCwd: useAnchorProject ? spawnCwd : null,
+    useAnchorProject,
+    prompt,
+    stdinText: promptParts.join('\n\n'),
+    outputFile,
+    schemaFile,
+    outputSchemaName: resolvedSchema?.name || null,
+    parentSessionId: sessionId,
+    verifyCmd: effectiveVerifyCmd,
+    verifyTimeoutSeconds: clampTimeoutSeconds(params.verify_timeout_seconds, 120, { min: 5, max: 600 }),
+    maxDurationSeconds: clampTimeoutSeconds(params.max_duration_seconds, DEFAULT_MAX_DURATION_SECONDS),
+    idleTimeoutSeconds: clampTimeoutSeconds(params.idle_timeout_seconds, DEFAULT_IDLE_TIMEOUT_SECONDS, { min: 15 }),
+    codexBin,
+  });
+
+  const waitSec = params.wait_seconds === undefined ? 120 : params.wait_seconds;
+  return waitForJob(job.id, waitSec);
+}
+
+/**
+ * Run structured non-interactive code review via `codex exec review --json`.
+ */
 export async function startReview(params = {}) {
   const targetCwd = validateDirectory(params.cwd, 'cwd');
   const { path: codexBin } = resolveCodexBinary();
@@ -989,8 +1434,53 @@ export async function startReview(params = {}) {
       ? params.task_name.trim()
       : `review: ${path.basename(targetCwd)}`;
 
-  const args = ['review'];
-  if (params.uncommitted === true) {
+  const modelCfg = resolveEffectiveModelConfig({
+    model: params.model,
+    reasoning_effort: params.reasoning_effort,
+    preset: params.preset,
+  });
+
+  const resolvedSchema = resolveOutputSchema(params.output_schema);
+  ensureTempDir();
+  const tempToken = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const outputFile = path.join(getTempDir(), `out_${tempToken}.txt`);
+  const schemaFile = resolvedSchema
+    ? writeTempSchemaFile(getTempDir(), tempToken, resolvedSchema.schema)
+    : null;
+
+  const args = [
+    'exec',
+    'review',
+    '--json',
+    '-c',
+    'approval_policy="never"',
+    '-o',
+    outputFile,
+  ];
+
+  if (modelCfg.cliModelArg) {
+    args.push('-m', modelCfg.cliModelArg);
+  }
+  if (modelCfg.cliEffortArg) {
+    args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
+  }
+  if (schemaFile) {
+    args.push('--output-schema', schemaFile);
+  }
+  if (params.worktree === true) {
+    args.push('--worktree');
+  }
+  if (params.ephemeral === true) {
+    args.push('--ephemeral');
+  }
+  if (params.skip_git_repo_check === true) {
+    args.push('--skip-git-repo-check');
+  }
+
+  const hasTargetFlag = Boolean(params.uncommitted === true || params.base || params.commit);
+  const hasPrompt = typeof params.prompt === 'string' && params.prompt.trim().length > 0;
+
+  if (params.uncommitted === true || (!hasTargetFlag && !hasPrompt)) {
     args.push('--uncommitted');
   }
   if (params.base) {
@@ -1002,13 +1492,9 @@ export async function startReview(params = {}) {
   if (params.title) {
     args.push('--title', String(params.title));
   }
-
-  const hasPrompt = typeof params.prompt === 'string' && params.prompt.trim().length > 0;
   if (hasPrompt) {
     args.push('-');
   }
-
-  const modelCfg = resolveEffectiveModelConfig({});
 
   const job = createJob({
     kind: 'review',
@@ -1016,21 +1502,173 @@ export async function startReview(params = {}) {
     taskName,
     model: modelCfg.effectiveModel,
     reasoningEffort: modelCfg.effectiveReasoningEffort,
-    preset: null,
+    preset: modelCfg.presetUsed,
     sandbox: 'read-only',
     args,
     spawnCwd: targetCwd,
     targetCwd,
     anchorCwd: null,
     useAnchorProject: false,
-    prompt: hasPrompt ? params.prompt : '(codex review)',
+    prompt: hasPrompt ? params.prompt : '(codex exec review)',
     stdinText: hasPrompt ? params.prompt : '',
-    outputFile: null,
+    outputFile,
+    schemaFile,
+    outputSchemaName: resolvedSchema?.name || null,
+    maxDurationSeconds: clampTimeoutSeconds(params.max_duration_seconds, DEFAULT_MAX_DURATION_SECONDS),
+    idleTimeoutSeconds: clampTimeoutSeconds(params.idle_timeout_seconds, DEFAULT_IDLE_TIMEOUT_SECONDS, { min: 15 }),
     codexBin,
   });
 
   const waitSec = params.wait_seconds === undefined ? 120 : params.wait_seconds;
   return waitForJob(job.id, waitSec);
+}
+
+/**
+ * Queue a mid-flight steering message into an existing Codex thread (`codex queue`).
+ */
+export async function steerJob(params = {}) {
+  const message = validateNonEmptyString(params.message, 'message').trim();
+  const jobId = typeof params.job_id === 'string' && params.job_id.trim() ? params.job_id.trim() : null;
+  let sessionId =
+    typeof params.session_id === 'string' && params.session_id.trim()
+      ? params.session_id.trim()
+      : null;
+
+  let liveJob = jobId ? jobs.get(jobId) || null : null;
+  if (!sessionId && liveJob?.sessionId) {
+    sessionId = liveJob.sessionId;
+  }
+  if (!sessionId && jobId) {
+    const persisted = loadJobDetail(jobId);
+    sessionId = persisted?.session_id || null;
+  }
+  if (!liveJob && sessionId) {
+    for (const j of jobs.values()) {
+      if (j.sessionId === sessionId) {
+        liveJob = j;
+        break;
+      }
+    }
+  }
+
+  if (!sessionId) {
+    throw new Error(
+      jobId
+        ? `Job "${jobId}" has not reported a session_id yet (still initializing or failed early).`
+        : 'Provide either job_id or session_id to steer.'
+    );
+  }
+
+  const { path: codexBin } = resolveCodexBinary();
+  const args = ['queue', '--thread', sessionId, '--message', message];
+  if (params.resume === true) {
+    args.push('--resume');
+  }
+
+  const execRes = await new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(codexBin, args, {
+      cwd: liveJob?.targetCwd || process.cwd(),
+      env: process.env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const timer = setTimeout(() => {
+      terminateProcessTree(child);
+      resolve({ code: null, stdout, stderr: `${stderr}\nTimed out after 15s`.trim() });
+    }, 15_000);
+    child.stdout.on('data', (c) => {
+      stdout += c.toString('utf8');
+    });
+    child.stderr.on('data', (c) => {
+      stderr += c.toString('utf8');
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ code: null, stdout, stderr: err.message });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+
+  if (execRes.code === 0) {
+    if (liveJob) {
+      pushTerminalLine(liveJob, 'info', `[STEER] ${message}`);
+      pushRing(liveJob.recentEvents, `steer: ${truncateText(message, 180)}`, MAX_RECENT_EVENTS);
+      pushRing(liveJob.transcriptItems, { kind: 'steer', text: message }, MAX_TRANSCRIPT_ITEMS);
+      persistJob(liveJob, { force: true });
+    }
+    return {
+      ok: true,
+      queued: true,
+      job_id: liveJob?.id || jobId,
+      session_id: sessionId,
+      output: execRes.stdout || 'Message queued.',
+    };
+  }
+
+  return {
+    ok: false,
+    queued: false,
+    job_id: liveJob?.id || jobId,
+    session_id: sessionId,
+    error: execRes.stderr || execRes.stdout || `codex queue exited with code ${execRes.code}`,
+    fallback_hint:
+      'Active standalone `codex exec` process may not be attached to a daemon thread store. Wait for the current turn to complete and call `codex_resume`, or call `codex_cancel` and relaunch with updated instructions.',
+  };
+}
+
+/**
+ * Paginated on-demand access to full terminal_lines / transcript_items without bloating snapshots.
+ */
+export function getJobLogs(params = {}) {
+  const jobId = validateNonEmptyString(params.job_id, 'job_id').trim();
+  const detail = getLiveJobDetail(jobId);
+  if (!detail) {
+    throw new Error(`Unknown job_id: ${jobId}`);
+  }
+
+  const source = params.source || 'transcript';
+  const onlyErrors = params.only_errors === true;
+  const rawOffset = Number(params.offset ?? 0);
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+  const rawLimit = Number(params.limit ?? 30);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 200) : 30;
+
+  let items = [];
+  if (source === 'terminal') {
+    items = Array.isArray(detail.terminal_lines) ? detail.terminal_lines : [];
+    if (onlyErrors) {
+      items = items.filter((l) => l && (l.level === 'error' || l.level === 'stderr'));
+    }
+  } else {
+    items = Array.isArray(detail.transcript_items) ? detail.transcript_items : [];
+    if (onlyErrors) {
+      items = items.filter(
+        (it) =>
+          it &&
+          (it.kind === 'error' ||
+            (it.kind === 'command' && it.exit_code !== null && it.exit_code !== 0) ||
+            (it.kind === 'verify' && it.passed === false))
+      );
+    }
+  }
+
+  const sliced = items.slice(offset, offset + limit);
+  return {
+    job_id: jobId,
+    status: detail.status,
+    source,
+    only_errors: onlyErrors,
+    total: items.length,
+    offset,
+    limit,
+    has_more: offset + sliced.length < items.length,
+    items: sliced,
+  };
 }
 
 export async function getJobStatus(params = {}) {
@@ -1047,39 +1685,24 @@ function getMergedAllSummaries() {
     }
   }
   for (const job of jobs.values()) {
-    const rec = buildLedgerRecord(job);
-    const rawMsg = String(rec.last_message || '').replace(/\s+/g, ' ').trim();
-    byId.set(job.id, {
-      job_id: rec.job_id,
-      kind: rec.kind,
-      group: rec.group,
-      task_name: rec.task_name,
-      status: rec.status,
-      session_id: rec.session_id,
-      model: rec.model,
-      reasoning_effort: rec.reasoning_effort,
-      preset: rec.preset,
-      sandbox: rec.sandbox,
-      target_cwd: rec.target_cwd,
-      anchor_cwd: rec.anchor_cwd,
-      use_anchor_project: rec.use_anchor_project,
-      started_at_ms: rec.started_at_ms,
-      finished_at_ms: rec.finished_at_ms,
-      elapsed_sec: rec.elapsed_sec,
-      exit_code: rec.exit_code,
-      usage: rec.usage,
-      last_message_preview: rawMsg.length > 240 ? `${rawMsg.slice(0, 237)}...` : rawMsg,
-      latest_event: rec.recent_events.length > 0 ? rec.recent_events[rec.recent_events.length - 1] : '',
-      error: rec.error,
-    });
+    byId.set(job.id, buildJobSummary(buildLedgerRecord(job)));
   }
   return Array.from(byId.values()).sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
 }
 
 function countStatuses(items) {
-  const counts = { total: items.length, running: 0, completed: 0, failed: 0, cancelled: 0, interrupted: 0 };
+  const counts = {
+    total: items.length,
+    queued: 0,
+    running: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    interrupted: 0,
+  };
   for (const item of items) {
-    if (item.status === 'running') counts.running++;
+    if (item.status === 'queued') counts.queued++;
+    else if (item.status === 'running') counts.running++;
     else if (item.status === 'completed') counts.completed++;
     else if (item.status === 'failed') counts.failed++;
     else if (item.status === 'cancelled') counts.cancelled++;
@@ -1118,20 +1741,20 @@ export async function getGroupStatus(params = {}) {
   const clampedWait = Number.isFinite(rawWait) ? Math.min(Math.max(rawWait, 0), 600) : 0;
   const waitMode = params.wait_mode || (clampedWait > 0 ? 'all' : 'none');
 
-  const liveRunning = [];
+  const liveActive = [];
   for (const job of jobs.values()) {
-    if (job.group === groupName && job.status === 'running') {
-      liveRunning.push(job);
+    if (job.group === groupName && (job.status === 'running' || job.status === 'queued')) {
+      liveActive.push(job);
     }
   }
 
-  if (liveRunning.length > 0 && clampedWait > 0 && waitMode !== 'none') {
+  if (liveActive.length > 0 && clampedWait > 0 && waitMode !== 'none') {
     let timer = null;
     try {
       const waitPromise =
-        waitMode === 'any'
-          ? Promise.race(liveRunning.map((j) => j.donePromise))
-          : Promise.all(liveRunning.map((j) => j.donePromise));
+        waitMode === 'any' || waitMode === 'step'
+          ? Promise.race(liveActive.map((j) => j.donePromise))
+          : Promise.all(liveActive.map((j) => j.donePromise));
       await Promise.race([
         waitPromise,
         new Promise((resolve) => {
@@ -1146,13 +1769,14 @@ export async function getGroupStatus(params = {}) {
   const groupItems = getMergedAllSummaries().filter((item) => item.group === groupName);
   groupItems.sort((a, b) => (a.started_at_ms ?? 0) - (b.started_at_ms ?? 0));
 
+  // Always return lean, context-safe snapshots (never dump raw 600-line logs into model context).
   const enriched = groupItems.map((item) => {
     const live = jobs.get(item.job_id);
     if (live) {
       return formatJobSnapshot(live);
     }
     const detail = loadJobDetail(item.job_id);
-    return detail || item;
+    return detail ? formatPersistedJobSnapshot(detail) : item;
   });
 
   return {
@@ -1163,24 +1787,26 @@ export async function getGroupStatus(params = {}) {
 }
 
 function terminateSingleJob(job) {
-  if (!job || job.status !== 'running') return;
+  if (!job || (job.status !== 'running' && job.status !== 'queued')) return;
   job.cancelRequested = true;
-  const pid = job.child?.pid;
-  if (pid) {
-    try {
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-    } catch {
-      // ignore
-    }
+
+  if (job.status === 'queued') {
+    const idx = pendingQueue.indexOf(job);
+    if (idx !== -1) pendingQueue.splice(idx, 1);
+    cleanupTempFile(job.schemaFile);
+    job.status = 'cancelled';
+    job.finishedAt = Date.now();
+    pushTerminalLine(job, 'done', '[CANCELLED] Cancelled while queued');
+    persistJob(job, { force: true, sync: true });
+    job.resolveDone(job);
+    return;
   }
-  try {
-    job.child?.kill();
-  } catch {
-    // ignore
+
+  if (job.watchdogTimer) {
+    clearInterval(job.watchdogTimer);
+    job.watchdogTimer = null;
   }
+  terminateProcessTree(job.child);
 }
 
 export async function cancelJob(params = {}) {
@@ -1196,10 +1822,10 @@ export async function cancelJob(params = {}) {
     const job = jobs.get(jobId);
     if (!job) {
       const persisted = loadJobDetail(jobId);
-      if (persisted) return persisted;
+      if (persisted) return formatPersistedJobSnapshot(persisted);
       throw new Error(`Unknown job_id: ${jobId}`);
     }
-    if (job.status !== 'running') {
+    if (job.status !== 'running' && job.status !== 'queued') {
       return formatJobSnapshot(job);
     }
     terminateSingleJob(job);
@@ -1209,7 +1835,7 @@ export async function cancelJob(params = {}) {
   const groupName = params.group.trim();
   const targets = [];
   for (const job of jobs.values()) {
-    if (job.group === groupName && job.status === 'running') {
+    if (job.group === groupName && (job.status === 'running' || job.status === 'queued')) {
       targets.push(job);
       terminateSingleJob(job);
     }
@@ -1225,6 +1851,37 @@ export async function cancelJob(params = {}) {
     cancelled_count: snapshots.length,
     jobs: snapshots,
   };
+}
+
+/**
+ * Terminate all active/queued child Codex processes cleanly on MCP server exit.
+ */
+export function shutdownAllJobs() {
+  for (const job of jobs.values()) {
+    if (job.status === 'running' || job.status === 'queued') {
+      job.cancelRequested = true;
+      if (job.watchdogTimer) {
+        clearInterval(job.watchdogTimer);
+        job.watchdogTimer = null;
+      }
+      if (job.child) {
+        terminateProcessTree(job.child);
+      }
+      cleanupTempFile(job.outputFile);
+      cleanupTempFile(job.schemaFile);
+      job.status = 'interrupted';
+      job.finishedAt = Date.now();
+      job.error = 'MCP server shutting down; active job terminated cleanly.';
+      try {
+        saveJobRecord(buildLedgerRecord(job));
+      } catch {
+        // best effort
+      }
+    }
+  }
+  pendingQueue.length = 0;
+  activeRunningCount = 0;
+  flushPendingLedgerWritesSync();
 }
 
 export function listJobsSummary() {
@@ -1269,6 +1926,9 @@ export function getOverviewData(dashboardUrl = null) {
     codex: getCodexInfo(),
     anchorDir: getAnchorDir(),
     dashboardUrl,
+    maxConcurrency: getMaxConcurrency(),
+    activeRunning: activeRunningCount,
+    queuedCount: pendingQueue.length,
     modelsCatalog: getModelsCatalog({ includeHidden: false }),
     routing: getRoutingSettings(),
     totals: countStatuses(all),

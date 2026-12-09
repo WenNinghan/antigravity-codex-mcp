@@ -187,6 +187,10 @@
     }
     .dot.completed { background: var(--green); }
     .dot.failed { background: var(--red); }
+    .dot.queued, .dot.waiting_approval, .dot.needs_attention {
+      background: var(--amber);
+      box-shadow: 0 0 0 3px rgba(210, 153, 34, 0.2);
+    }
     .dot.cancelled, .dot.interrupted, .dot.pending, .dot.skipped { background: var(--ink-muted); }
 
     @keyframes pulse {
@@ -321,6 +325,14 @@
     .wb-cell.status-completed.role-implement .wb-cell-dot,
     .wb-cell.status-completed.role-rework .wb-cell-dot { background: var(--role-impl); }
     .wb-cell.status-completed.role-synthesize .wb-cell-dot { background: var(--role-plan); }
+    .wb-cell.role-gate .wb-cell-dot { border-color: var(--blue); }
+    .wb-cell.status-completed.role-gate .wb-cell-dot { background: var(--green); border-color: var(--green); }
+    .wb-cell.status-waiting_approval .wb-cell-dot {
+      background: var(--amber);
+      border-color: var(--amber);
+      box-shadow: 0 0 0 3px rgba(210, 153, 34, 0.24);
+      animation: pulse 1.6s infinite;
+    }
     .wb-cell.status-failed .wb-cell-dot { background: var(--red); border-color: var(--red); }
     .wb-cell.status-skipped .wb-cell-dot,
     .wb-cell.status-pending .wb-cell-dot { border-color: var(--ink-muted); }
@@ -393,6 +405,90 @@
       color: var(--role-rev);
       background: rgba(212, 106, 135, 0.16);
     }
+    .verdict-pill.warn {
+      color: var(--amber);
+      background: rgba(210, 153, 34, 0.16);
+    }
+
+    .approval-banner {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      background: rgba(210, 153, 34, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .approval-banner-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--amber);
+    }
+    .approval-banner-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .approval-note-input {
+      flex: 1;
+      height: 27px;
+      padding: 0 8px;
+      border-radius: 5px;
+      border: 1px solid var(--hairline);
+      background: var(--canvas);
+      color: var(--ink);
+      font-size: 12px;
+      outline: none;
+    }
+    .approval-note-input:focus { border-color: var(--amber); }
+    .approval-btn {
+      height: 27px;
+      padding: 0 10px;
+      border-radius: 5px;
+      border: 1px solid var(--hairline);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .approval-btn.primary {
+      background: var(--role-impl);
+      border-color: var(--role-impl);
+      color: #ffffff;
+    }
+    .approval-btn.danger {
+      border-color: rgba(229, 107, 111, 0.45);
+      color: var(--red);
+    }
+
+    .cli-steer {
+      margin: 4px 0;
+      padding: 6px 10px;
+      border-left: 2px solid var(--blue);
+      background: rgba(106, 169, 255, 0.08);
+      color: var(--ink);
+      font-size: 12px;
+    }
+    .cli-verify-card {
+      margin: 4px 0;
+      padding: 7px 10px;
+      border-left: 2px solid var(--green);
+      background: rgba(63, 185, 80, 0.07);
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .cli-verify-card.fail {
+      border-left-color: var(--red);
+      background: rgba(229, 107, 111, 0.08);
+    }
+    .footer-btn.accent { color: var(--role-impl); font-weight: 600; }
 
     .wb-cell-preview {
       padding: 1px 0 4px;
@@ -945,6 +1041,8 @@
     <footer class="footer">
       <div class="footer-left" id="footer-status">就绪</div>
       <div class="footer-actions">
+        <button type="button" class="footer-btn accent hidden" id="send-gemini-btn" title="将当前任务/步骤结论发给主对话中的 Gemini 分析决策">发给 Gemini</button>
+        <button type="button" class="footer-btn hidden" id="attach-ctx-btn" title="将当前输出/报错附加到下条消息上下文">附带上下文</button>
         <button type="button" class="footer-btn hidden" id="copy-session-btn">Copy session</button>
         <button type="button" class="footer-btn hidden" id="copy-output-btn">Copy output</button>
       </div>

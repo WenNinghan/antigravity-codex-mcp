@@ -6,17 +6,23 @@ import { getCodexInfo } from './codex-locator.mjs';
 import {
   cancelJob,
   getGroupStatus,
+  getJobLogs,
   getJobStatus,
   getLiveJobDetail,
   getOverviewData,
   listJobsSummary,
+  shutdownAllJobs,
   startExec,
+  startFork,
   startResume,
   startReview,
+  steerJob,
 } from './job-manager.mjs';
 import { getAnchorDir } from './ledger.mjs';
 import { getModelsCatalog, updateRoutingSettings } from './models-catalog.mjs';
+import { listBuiltinSchemaNames } from './schemas.mjs';
 import {
+  approveWorkbook,
   cancelWorkbook,
   getWorkbookDetailForApp,
   getWorkbookStatus,
@@ -28,6 +34,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_HTML_PATH = path.resolve(__dirname, '..', 'dist', 'console.html');
 const APP_URI = 'ui://codex-executor/console.html';
 const APP_MIME = 'text/html;profile=mcp-app';
+const SERVER_VERSION = '3.0.0';
 
 const SUPPORTED_PROTOCOLS = new Set(['2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL = '2024-11-05';
@@ -39,11 +46,48 @@ const APP_ONLY_META = {
   },
 };
 
+const CONTEXT_PACK_SCHEMA = {
+  type: 'object',
+  description:
+    'Optional structured Task Contract / Context Pack prepended to the prompt to avoid cold codebase wandering.',
+  properties: {
+    files: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Key target files / line hints for Codex to inspect first.',
+    },
+    invariants: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Hard requirements / invariants that must not be violated.',
+    },
+    forbidden_paths: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Files or directories Codex must not modify.',
+    },
+    verify_cmd: {
+      type: 'string',
+      description: 'Objective deterministic verification command (also auto-run after completion).',
+    },
+    notes: {
+      type: 'string',
+      description: 'Extra concise architectural guidance.',
+    },
+  },
+};
+
+const OUTPUT_SCHEMA_PROP = {
+  oneOf: [{ type: 'string' }, { type: 'object' }],
+  description:
+    'Optional `--output-schema` constraint: built-in preset name ("review_verdict" | "audit_report") or custom strict JSON Schema object.',
+};
+
 const TOOLS = [
   {
     name: 'codex_run',
     description:
-      'Delegate a coding, research, refactoring, or audit task to the local OpenAI Codex CLI (`codex exec`). Supports anchor project grouping (`group` + `task_name`), concurrent async fan-out (`wait_seconds: 0`), GPT model/reasoning presets (`fast`, `balanced`, `deep`, `ultra`), and returns `session_id` for follow-ups via `codex_resume`.',
+      'Delegate a coding, research, refactoring, or audit task to the local OpenAI Codex CLI (`codex exec`). Supports structured `context_pack`, deterministic `verify_cmd`, strict `output_schema`, concurrency queuing, timeouts, async fan-out (`wait_seconds: 0`), and returns objective evidence (`changed_files`, `git_diff_stat`, `commands_summary`) plus `session_id` for `codex_resume` / `codex_fork`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -64,11 +108,23 @@ const TOOLS = [
           type: 'string',
           description: 'Numbered child agent label (e.g., "01-库结构盘点").',
         },
+        context_pack: CONTEXT_PACK_SCHEMA,
+        verify_cmd: {
+          type: 'string',
+          description:
+            'Optional deterministic shell command (0 LLM tokens) run in cwd automatically after Codex finishes.',
+        },
+        verify_timeout_seconds: {
+          type: 'number',
+          default: 120,
+          description: 'Timeout in seconds for verify_cmd (5..600).',
+        },
+        output_schema: OUTPUT_SCHEMA_PROP,
         use_anchor_project: {
           type: 'boolean',
-          default: true,
+          default: false,
           description:
-            'Anchor Codex session metadata in CODEX_ANCHOR_DIR while granting --add-dir access to cwd.',
+            'When false (v3 default), spawns directly in `-C cwd` for native AGENTS.md & Git context while still storing all ledger/console records in CODEX_ANCHOR_DIR. Set true to force `-C CODEX_ANCHOR_DIR` with `--add-dir cwd`.',
         },
         preset: {
           type: 'string',
@@ -119,7 +175,17 @@ const TOOLS = [
         ephemeral: {
           type: 'boolean',
           default: false,
-          description: 'Do not persist session files to disk (disables resume).',
+          description: 'Do not persist session files to disk (disables resume/fork).',
+        },
+        max_duration_seconds: {
+          type: 'number',
+          default: 900,
+          description: 'Hard wall-clock watchdog timeout in seconds (0 disables; 10..3600).',
+        },
+        idle_timeout_seconds: {
+          type: 'number',
+          default: 300,
+          description: 'Hung-process watchdog timeout with no stdout/stderr activity (0 disables; 15..3600).',
         },
         wait_seconds: {
           type: 'number',
@@ -134,13 +200,13 @@ const TOOLS = [
   {
     name: 'codex_resume',
     description:
-      'Continue an existing Codex CLI session (`codex exec resume`) with follow-up instructions or fixes, keeping full prior context.',
+      'Continue an existing Codex CLI session (`codex exec resume`) with follow-up instructions, multimodal screenshot attachments (`images`), structured `output_schema`, or post-fix `verify_cmd`, keeping full prior context.',
     inputSchema: {
       type: 'object',
       properties: {
         session_id: {
           type: 'string',
-          description: 'Session UUID returned by codex_run, or "last" for the most recent session.',
+          description: 'Session UUID returned by codex_run/codex_fork/codex_review, or "last".',
         },
         prompt: {
           type: 'string',
@@ -157,6 +223,21 @@ const TOOLS = [
         task_name: {
           type: 'string',
           description: 'Optional child task label override.',
+        },
+        images: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional image/screenshot paths (`-i`) to attach to the resumed prompt.',
+        },
+        output_schema: OUTPUT_SCHEMA_PROP,
+        verify_cmd: {
+          type: 'string',
+          description: 'Optional deterministic shell verification command run after the resumed turn.',
+        },
+        verify_timeout_seconds: {
+          type: 'number',
+          default: 120,
+          description: 'Timeout in seconds for verify_cmd (5..600).',
         },
         preset: {
           type: 'string',
@@ -178,10 +259,34 @@ const TOOLS = [
           enum: REASONING_EFFORTS,
           description: 'Optional reasoning effort override.',
         },
+        worktree: {
+          type: 'boolean',
+          default: false,
+          description: 'Run the resumed turn in a managed Git worktree.',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'Do not persist resumed session changes to disk.',
+        },
+        use_anchor_project: {
+          type: 'boolean',
+          description: 'Optional anchor directory mode override.',
+        },
         skip_git_repo_check: {
           type: 'boolean',
           default: true,
           description: 'Allow running outside a Git repository.',
+        },
+        max_duration_seconds: {
+          type: 'number',
+          default: 900,
+          description: 'Hard wall-clock timeout in seconds (0 disables).',
+        },
+        idle_timeout_seconds: {
+          type: 'number',
+          default: 300,
+          description: 'No-output idle watchdog timeout in seconds (0 disables).',
         },
         wait_seconds: {
           type: 'number',
@@ -193,9 +298,115 @@ const TOOLS = [
     },
   },
   {
+    name: 'codex_fork',
+    description:
+      'Fork a warmed Codex CLI session (`codex exec fork`) into a brand-new independent session inheriting prior codebase exploration and prompt cache. Ideal for fanning out N parallel workers after 1 fast read-only scout.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: {
+          type: 'string',
+          description: 'Parent session UUID to fork from.',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Instructions for this forked child branch.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional target working directory override (inherits parent cwd by default).',
+        },
+        group: {
+          type: 'string',
+          description: 'Optional task group name override (inherits parent group by default).',
+        },
+        task_name: {
+          type: 'string',
+          description: 'Numbered child label for this forked worker.',
+        },
+        context_pack: CONTEXT_PACK_SCHEMA,
+        sandbox: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'danger-full-access'],
+          description: 'Sandbox policy for this forked worker.',
+        },
+        preset: {
+          type: 'string',
+          enum: ['fast', 'balanced', 'deep', 'ultra'],
+          description: 'Optional model + reasoning preset.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional GPT model slug override.',
+        },
+        reasoning_effort: {
+          type: 'string',
+          enum: REASONING_EFFORTS,
+          description: 'Optional reasoning effort override.',
+        },
+        images: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional image file paths (`-i`) to attach.',
+        },
+        output_schema: OUTPUT_SCHEMA_PROP,
+        verify_cmd: {
+          type: 'string',
+          description: 'Optional deterministic shell verification command run after fork completes.',
+        },
+        verify_timeout_seconds: {
+          type: 'number',
+          default: 120,
+          description: 'Timeout in seconds for verify_cmd (5..600).',
+        },
+        worktree: {
+          type: 'boolean',
+          default: false,
+          description: 'Isolate this forked worker inside a new managed Git worktree.',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'Do not persist forked session files to disk.',
+        },
+        use_anchor_project: {
+          type: 'boolean',
+          description: 'Optional anchor directory mode override.',
+        },
+        approval_policy: {
+          type: 'string',
+          enum: ['never', 'on-request'],
+          default: 'never',
+          description: 'Approval policy for the forked session.',
+        },
+        skip_git_repo_check: {
+          type: 'boolean',
+          default: true,
+          description: 'Allow running outside a Git repository.',
+        },
+        max_duration_seconds: {
+          type: 'number',
+          default: 900,
+          description: 'Hard wall-clock timeout in seconds (0 disables).',
+        },
+        idle_timeout_seconds: {
+          type: 'number',
+          default: 300,
+          description: 'No-output idle watchdog timeout in seconds (0 disables).',
+        },
+        wait_seconds: {
+          type: 'number',
+          default: 120,
+          description: 'Seconds to wait before returning running status with job_id (0..600). Use 0 for parallel fan-out.',
+        },
+      },
+      required: ['session_id', 'prompt'],
+    },
+  },
+  {
     name: 'codex_review',
     description:
-      'Run non-interactive Codex code review (`codex review`) on uncommitted changes, a branch diff, or a specific commit.',
+      'Run structured non-interactive Codex code review (`codex exec review --json`) with model/reasoning selection, optional `output_schema`, full JSONL streaming, usage tracking, and resumable `session_id`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -212,6 +423,21 @@ const TOOLS = [
           type: 'string',
           description: 'Child task label in the orchestrator ledger.',
         },
+        preset: {
+          type: 'string',
+          enum: ['fast', 'balanced', 'deep', 'ultra'],
+          description: 'Optional model + reasoning preset.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional GPT model slug override (e.g., "gpt-6.2-sol" for cross-model review).',
+        },
+        reasoning_effort: {
+          type: 'string',
+          enum: REASONING_EFFORTS,
+          description: 'Optional reasoning effort override.',
+        },
+        output_schema: OUTPUT_SCHEMA_PROP,
         uncommitted: {
           type: 'boolean',
           description: 'Review staged, unstaged, and untracked changes.',
@@ -232,6 +458,31 @@ const TOOLS = [
           type: 'string',
           description: 'Optional custom review instructions.',
         },
+        worktree: {
+          type: 'boolean',
+          default: false,
+          description: 'Run review inside a managed Git worktree.',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'Do not persist review session files to disk.',
+        },
+        skip_git_repo_check: {
+          type: 'boolean',
+          default: false,
+          description: 'Allow running outside a Git repository.',
+        },
+        max_duration_seconds: {
+          type: 'number',
+          default: 900,
+          description: 'Hard wall-clock timeout in seconds (0 disables).',
+        },
+        idle_timeout_seconds: {
+          type: 'number',
+          default: 300,
+          description: 'No-output idle watchdog timeout in seconds (0 disables).',
+        },
         wait_seconds: {
           type: 'number',
           default: 120,
@@ -242,15 +493,79 @@ const TOOLS = [
     },
   },
   {
-    name: 'codex_status',
+    name: 'codex_steer',
     description:
-      'Check status or continue waiting for an in-progress or finished Codex job by job_id.',
+      'Queue a mid-flight course-correction message into an existing Codex session (`codex queue`). Accepts either `job_id` or `session_id`.',
     inputSchema: {
       type: 'object',
       properties: {
         job_id: {
           type: 'string',
-          description: 'Job ID returned by codex_run, codex_resume, or codex_review.',
+          description: 'Job ID of a running/recent job (auto-resolves session_id).',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Target Codex session UUID (optional if job_id is supplied).',
+        },
+        message: {
+          type: 'string',
+          description: 'Steering / course-correction instruction to queue.',
+        },
+        resume: {
+          type: 'boolean',
+          default: false,
+          description: 'Pass `--resume` to try resuming the thread after queueing.',
+        },
+      },
+      required: ['message'],
+    },
+  },
+  {
+    name: 'codex_logs',
+    description:
+      'Paginated on-demand reader for detailed `transcript` or `terminal` logs of a job without bloating default status snapshots.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'Job ID to inspect.',
+        },
+        source: {
+          type: 'string',
+          enum: ['transcript', 'terminal'],
+          default: 'transcript',
+          description: 'Structured transcript items or raw terminal lines.',
+        },
+        offset: {
+          type: 'number',
+          default: 0,
+          description: 'Zero-based start index.',
+        },
+        limit: {
+          type: 'number',
+          default: 30,
+          description: 'Maximum items to return (1..200).',
+        },
+        only_errors: {
+          type: 'boolean',
+          default: false,
+          description: 'Filter to failed commands, failed verify gates, and error lines only.',
+        },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'codex_status',
+    description:
+      'Check status or continue waiting for an in-progress, queued, or finished Codex job by job_id. Returns a lean context-safe snapshot with objective evidence.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'Job ID returned by codex_run, codex_resume, codex_fork, or codex_review.',
         },
         wait_seconds: {
           type: 'number',
@@ -264,7 +579,7 @@ const TOOLS = [
   {
     name: 'codex_group_status',
     description:
-      'List all task groups or wait for/inspect all child agents inside a specific `group`. Essential for multi-agent concurrent fan-out.',
+      'List all task groups or wait for/inspect all child agents inside a specific `group` with lean context-safe snapshots. Supports `wait_mode`: "all", "any", "step", or "none".',
     inputSchema: {
       type: 'object',
       properties: {
@@ -275,19 +590,19 @@ const TOOLS = [
         wait_seconds: {
           type: 'number',
           default: 0,
-          description: 'Seconds to wait for running agents in the specified group (0..600).',
+          description: 'Seconds to wait for running/queued agents in the specified group (0..600).',
         },
         wait_mode: {
           type: 'string',
-          enum: ['all', 'any', 'none'],
-          description: 'Wait until all finish, any finishes, or return immediately.',
+          enum: ['all', 'any', 'step', 'none'],
+          description: 'Wait until all finish, any/step finishes, or return immediately.',
         },
       },
     },
   },
   {
     name: 'codex_cancel',
-    description: 'Terminate a running Codex job (by job_id) or all running jobs in a group.',
+    description: 'Terminate a running/queued Codex job (by job_id) or all active jobs in a group.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -297,7 +612,7 @@ const TOOLS = [
         },
         group: {
           type: 'string',
-          description: 'Cancel all running jobs in this task group.',
+          description: 'Cancel all active jobs in this task group.',
         },
       },
     },
@@ -334,13 +649,13 @@ const TOOLS = [
   {
     name: 'codex_workbook',
     description:
-      'Run or inspect an autonomous multi-step Codex collaboration Workbook (e.g., implement -> cross-model adversarial review -> in-session resume rework -> verify, or concurrent dual-domain audit -> synthesis). Supports actions: "start", "status", "cancel".',
+      'Run, monitor, approve, or cancel an autonomous multi-step Codex collaboration Workbook with event-driven DAG scheduling, 0-token deterministic `verify_cmd` gates, strict `--output-schema` verdicts, bounded multi-round rework (`max_rework_rounds`), honest `needs_attention` terminal states, and step-level wakeup (`wait_mode: "step"`).',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['start', 'status', 'cancel'],
+          enum: ['start', 'status', 'approve', 'cancel'],
           description: 'Defaults to "start" when goal/steps are provided, otherwise "status".',
         },
         title: {
@@ -362,13 +677,33 @@ const TOOLS = [
           description:
             'Autonomous workflow mode: "implement_review_loop" (default), "dual_audit" (parallel audits + synthesis), or "custom".',
         },
+        verify_cmd: {
+          type: 'string',
+          description:
+            'Optional 0-token deterministic test/build command run right after implement/rework before invoking LLM reviewers.',
+        },
+        max_rework_rounds: {
+          type: 'number',
+          default: 2,
+          description: 'Maximum rework-and-verify cycles in implement_review_loop (0..3).',
+        },
+        use_output_schema: {
+          type: 'boolean',
+          default: true,
+          description: 'Enforce strict JSON Schema (`review_verdict` / `audit_report`) on review/verify/synthesize steps.',
+        },
+        approval_gate: {
+          type: 'string',
+          enum: ['before_review', 'before_rework'],
+          description: 'Optional pause gate requiring explicit action="approve" from Gemini or the user.',
+        },
         implement_model: {
           type: 'string',
-          description: 'Optional GPT model slug for implement/rework/state-audit steps (default: gpt-6.2-astra).',
+          description: 'Optional GPT model slug for implement/rework/state-audit steps (defaults via routing.json).',
         },
         review_model: {
           type: 'string',
-          description: 'Optional GPT model slug for adversarial review/verify/security-audit steps (default: gpt-6.2-sol).',
+          description: 'Optional GPT model slug for adversarial review/verify/security-audit steps (defaults via routing.json).',
         },
         steps: {
           type: 'array',
@@ -378,32 +713,56 @@ const TOOLS = [
             properties: {
               id: { type: 'string' },
               title: { type: 'string' },
-              role: { type: 'string' },
+              role: { type: 'string', description: 'implement | review | rework | verify | audit | synthesize | gate' },
               prompt: { type: 'string' },
+              verify_cmd: { type: 'string', description: 'Required when role="gate".' },
+              timeout_seconds: { type: 'number' },
               model: { type: 'string' },
               reasoning_effort: { type: 'string', enum: REASONING_EFFORTS },
               preset: { type: 'string', enum: ['fast', 'balanced', 'deep', 'ultra'] },
               sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+              output_schema: OUTPUT_SCHEMA_PROP,
               depends_on: { type: 'array', items: { type: 'string' } },
               resume_from_step: { type: 'string' },
+              fork_from_step: { type: 'string' },
+              require_approval: { type: 'boolean' },
               condition: { type: 'object' },
             },
-            required: ['prompt'],
           },
         },
         workbook_id: {
           type: 'string',
-          description: 'Workbook ID to inspect or cancel.',
+          description: 'Workbook ID to inspect, approve, or cancel.',
+        },
+        decision: {
+          type: 'string',
+          enum: ['continue', 'abort'],
+          default: 'continue',
+          description: 'Decision for action="approve".',
+        },
+        note: {
+          type: 'string',
+          description: 'Optional steering guidance injected into the resumed step on action="approve".',
         },
         use_anchor_project: {
           type: 'boolean',
-          default: true,
-          description: 'Keep session records anchored in CODEX_ANCHOR_DIR.',
+          default: false,
+          description: 'Override working root anchoring (false = native `-C cwd`, true = anchor dir + `--add-dir`).',
         },
         wait_seconds: {
           type: 'number',
           default: 0,
-          description: 'Seconds to wait for workbook completion before returning snapshot (0..600).',
+          description: 'Seconds to wait before returning snapshot (0..600; keep <= 90 in Antigravity).',
+        },
+        wait_mode: {
+          type: 'string',
+          enum: ['done', 'step'],
+          default: 'done',
+          description: '"done" waits for full completion; "step" wakes up immediately on any step state transition.',
+        },
+        since_revision: {
+          type: 'number',
+          description: 'With wait_mode="step", return immediately if workbook revision already advanced past this value.',
         },
       },
     },
@@ -412,7 +771,7 @@ const TOOLS = [
     name: 'codex_dashboard',
     title: 'Codex 终端监控',
     description:
-      'Open or refresh the native Antigravity side-pane / sidebar Codex CLI terminal monitor and multi-agent tree.',
+      'Open or refresh the native Antigravity side-pane / sidebar Codex CLI terminal monitor and Workbook timeline.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -432,7 +791,7 @@ const TOOLS = [
   {
     name: 'codex_info',
     description:
-      'Inspect the resolved local Codex CLI executable path, version, anchor directory, effective GPT defaults, and tracked jobs.',
+      'Inspect the resolved local Codex CLI executable path, version, anchor directory, concurrency limit, built-in output schemas, effective GPT defaults, and tracked jobs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -515,6 +874,20 @@ const TOOLS = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'codex_app_workbook_decision',
+    description: 'Internal MCP App approval gate handler for paused Workbooks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workbook_id: { type: 'string' },
+        decision: { type: 'string', enum: ['continue', 'abort'] },
+        note: { type: 'string' },
+      },
+      required: ['workbook_id', 'decision'],
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 function writeMessage(obj) {
@@ -545,8 +918,14 @@ async function handleToolCall(name, args) {
       return { data: await startExec(args), withStructured: false };
     case 'codex_resume':
       return { data: await startResume(args), withStructured: false };
+    case 'codex_fork':
+      return { data: await startFork(args), withStructured: false };
     case 'codex_review':
       return { data: await startReview(args), withStructured: false };
+    case 'codex_steer':
+      return { data: await steerJob(args), withStructured: false };
+    case 'codex_logs':
+      return { data: getJobLogs(args), withStructured: false };
     case 'codex_status':
       return { data: await getJobStatus(args), withStructured: false };
     case 'codex_group_status':
@@ -577,6 +956,9 @@ async function handleToolCall(name, args) {
       if (action === 'start') {
         return { data: await startWorkbook(args), withStructured: false };
       }
+      if (action === 'approve') {
+        return { data: await approveWorkbook(args), withStructured: false };
+      }
       if (action === 'cancel') {
         if (!args?.workbook_id) throw new Error('workbook_id is required for action="cancel".');
         return { data: await cancelWorkbook(args.workbook_id), withStructured: false };
@@ -594,10 +976,12 @@ async function handleToolCall(name, args) {
       return {
         data: {
           panel: 'Codex 终端监控',
+          version: SERVER_VERSION,
           anchor_dir: overview.anchorDir,
           groups_count: overview.groups.length,
           workbooks_count: overview.workbooks.length,
           running_count: overview.totals.running,
+          queued_count: overview.totals.queued,
           total_jobs: overview.totals.total,
         },
         structured: overview,
@@ -606,10 +990,16 @@ async function handleToolCall(name, args) {
     }
     case 'codex_info': {
       const catalog = getModelsCatalog({ includeHidden: false });
+      const overview = getOverviewData(null);
       return {
         data: {
+          server_version: SERVER_VERSION,
           codex: getCodexInfo({ forceRefresh: Boolean(args?.refresh) }),
           anchor_dir: getAnchorDir(),
+          max_concurrency: overview.maxConcurrency,
+          active_running: overview.activeRunning,
+          queued_count: overview.queuedCount,
+          builtin_output_schemas: listBuiltinSchemaNames(),
           effective_defaults: catalog.effective_defaults,
           jobs: listJobsSummary(),
         },
@@ -667,6 +1057,18 @@ async function handleToolCall(name, args) {
       const snapshot = await cancelWorkbook(wbId);
       return { data: snapshot, structured: snapshot, withStructured: true };
     }
+    case 'codex_app_workbook_decision': {
+      const wbId = typeof args?.workbook_id === 'string' ? args.workbook_id.trim() : '';
+      if (!wbId) {
+        throw new Error('workbook_id is required.');
+      }
+      const snapshot = await approveWorkbook({
+        workbook_id: wbId,
+        decision: args?.decision || 'continue',
+        note: args?.note,
+      });
+      return { data: snapshot, structured: snapshot, withStructured: true };
+    }
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -694,7 +1096,7 @@ async function handleMessage(msg) {
         },
         serverInfo: {
           name: 'codex-executor',
-          version: '2.2.0',
+          version: SERVER_VERSION,
         },
       });
       return;
@@ -717,7 +1119,7 @@ async function handleMessage(msg) {
             uri: APP_URI,
             name: 'Codex 终端监控',
             description:
-              'Antigravity side-pane & sidebar live Codex CLI console and multi-agent tree',
+              'Antigravity side-pane & sidebar live Codex CLI console and Workbook timeline',
             mimeType: APP_MIME,
             _meta: {
               ui: {
@@ -817,9 +1219,21 @@ rl.on('line', (line) => {
   handleMessage(parsed);
 });
 
-rl.on('close', () => {
-  process.exit(0);
-});
+let shuttingDown = false;
+function gracefulShutdown(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    shutdownAllJobs();
+  } catch (err) {
+    process.stderr.write(`[codex-executor] Shutdown cleanup error: ${err.message}\n`);
+  }
+  process.exit(exitCode);
+}
+
+rl.on('close', () => gracefulShutdown(0));
+process.on('SIGINT', () => gracefulShutdown(0));
+process.on('SIGTERM', () => gracefulShutdown(0));
 
 process.on('uncaughtException', (err) => {
   process.stderr.write(`[codex-executor] uncaughtException: ${err.stack || err.message}\n`);
