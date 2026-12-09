@@ -19,6 +19,10 @@
 [MCP 工具手册](#-mcp-工具与资源参考) ·
 [复现评测](#-测试与盲测复现)
 
+<br/><br/>
+
+<img src="./docs/assets/concept_v3.jpg" alt="Antigravity × Codex MCP v3.0 Architecture Concept" width="96%" />
+
 </div>
 
 ---
