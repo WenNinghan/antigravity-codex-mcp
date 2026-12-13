@@ -17,15 +17,15 @@ flowchart TD
     routing -->|读写 routing.json| ledger
 ```
 
-- **执行与分组。** `src/job-manager.mjs` 为每次执行分配 `job_id`，内置并发上限池（`CODEX_MAX_CONCURRENCY`，默认 `4`）与超时/卡死看门狗。v3.0 默认 `use_anchor_project: false` 直接在 `-C <targetCwd>` 启动以保留目标仓原生 `AGENTS.md` 与 Git 上下文；同时所有运行账本、任务组与 Workbook 仍统一持久化在 `CODEX_ANCHOR_DIR/_runs/`。支持 `codex exec`、`resume`（含 `-i` 传图）、`fork`、`exec review --json`、`queue` 与 `--output-schema`。
-- **持久化与证据。** `src/ledger.mjs` 采用串行化异步防抖落盘并将摘要写入 `<ANCHOR_DIR>/_runs/index.json`（保留最近 500 条），详情写入 `_runs/jobs/<job_id>.json`。返回给模型的状态快照统一经 `formatPersistedJobSnapshot` 裁剪大日志并附带 `src/evidence.mjs` 采集的客观 `changed_files`、`git_diff_stat`、`commands_summary` 与 `verify_result`。服务退出时自动终止全部活跃子进程树并刷盘。
-- **原生控制台。** `codex_dashboard` 返回摘要和结构化概览，并声明 Antigravity 的 `aux_pane` 与 `global` 入口。面板采用自适应降频轮询（活跃 `1.5s` / 空闲 `8s` / 隐藏暂停），并支持通过 `app.sendMessage`、`app.updateModelContext` 与 `codex_app_workbook_decision` 与主对话双向联动。
+- **双引擎执行与分组（v4.0）。** `src/engines/engine-router.mjs` 默认以 `CODEX_ENGINE=auto` 自动探测本机 `codex app-server --listen stdio://`，就绪后由 `src/engines/app-server-engine.mjs` 独立托管（直接复用 `~/.codex` 登录态且不干扰用户桌面端），解锁逐字 delta 流式、实时 Diff、毫秒级 `turn/steer`、交互审批与本机历史会话浏览；遇到旧版 CLI、探针失败、CLI 专属参数（`--worktree`/`--profile`/`--enable`）或连续崩溃时，自动触发熔断并零感回退到 `codex exec --json`。`src/job-manager.mjs` 统一承接并发池（`CODEX_MAX_CONCURRENCY`，默认 `4`）、超时/卡死看门狗与 `src/event-normalizer.mjs` 全量 12+ 种事件归一化。
+- **持久化与证据。** `src/ledger.mjs` 采用串行化异步防抖落盘并将摘要写入 `<ANCHOR_DIR>/_runs/index.json`（保留最近 500 条），详情写入 `_runs/jobs/<job_id>.json`。返回给模型的状态快照统一经 `formatPersistedJobSnapshot` 裁剪大日志并附带 `src/evidence.mjs` 采集的客观 `changed_files`、`git_diff_stat`、`commands_summary` 与 `verify_result`；侧边栏可按需通过 `codex_app_job_diff` 拉取彩色统一 Diff。服务退出时自动终止全部活跃子进程树并刷盘。
+- **原生富媒体控制台。** `codex_dashboard` 声明 `aux_pane`（含 `hideFloatingComposer: true`）与 `global` 入口。[`dist/console.html`](../dist/console.html) 离线打包 `marked` + `DOMPurify` + `KaTeX`（仅 WOFF2 字体）+ `highlight.js` + Diff 着色与结构化审查卡片，并提供自适应底部 Steer/Resume/Fork/Review 操控栏、引擎/插件/MCP 与 `codex doctor` 体检浮层，以及通过 `app.sendMessage` / `app.updateModelContext` 与主对话双向联动。
 
 ![Workbook 线性协作控制台](./assets/console_workbook_live.png)
 
 ## MCP 工具与资源清单
 
-`src/server.mjs` 的 `tools/list` 列出 20 个工具（13 个模型可见工具 + 7 个 App 专用工具）。宿主依据 `_meta.ui.visibility` 区分模型可调用的工具与面板专用工具。
+`src/server.mjs` 的 `tools/list` 列出 **30 个工具**（13 个模型可见工具 + 17 个 App 专用工具）。宿主依据 `_meta.ui.visibility` 区分模型可调用的工具与面板专用工具。
 
 ### 模型可见工具
 
@@ -71,12 +71,12 @@ flowchart TD
 
 | 内置 preset | model | reasoning_effort |
 | --- | --- | --- |
-| `fast` | `gpt-6.2-sol` | `low` |
-| `balanced` | `gpt-6.2-astra` | `medium` |
-| `deep` | `gpt-6.2-astra` | `high` |
-| `ultra` | `gpt-6.2-astra` | `ultra` |
+| `fast` | `gpt-6.3-astra` | `low` |
+| `balanced` | `gpt-6.3-astra` | `medium` |
+| `deep` | `gpt-6.3-astra` | `high` |
+| `ultra` | `gpt-6.3-astra` | `ultra` |
 
-首次读取路由时，服务在 `<ANCHOR_DIR>/_runs/routing.json` 写入内置 presets，两项默认值 `defaultModel` 和 `defaultReasoningEffort` 初始均为 `null`。表中是初始映射；该文件的 `presets` 可覆盖同名项。例如，按初始配置传入 `{"preset":"deep","reasoning_effort":"low"}`，最终组合为 `gpt-6.2-astra` 和 `low`。本机缓存中的模型及支持级别可通过 `codex_models` 查询。
+首次读取路由时，服务在 `<ANCHOR_DIR>/_runs/routing.json` 写入内置 presets，两项默认值 `defaultModel` 和 `defaultReasoningEffort` 初始均为 `null`。表中是初始映射；该文件的 `presets` 可覆盖同名项。例如，按初始配置传入 `{"preset":"deep","reasoning_effort":"low"}`，最终组合为 `gpt-6.3-astra` 和 `low`。本机缓存中的模型及支持级别可通过 `codex_models` 查询。
 
 对 `codex_run` 和 `codex_resume`，前三层解析出的值分别作为 `-m` 和 `-c model_reasoning_effort=…` 传给 CLI。某个字段在前三层均为空时，服务省略对应 CLI 覆盖参数，让 Codex 自行应用配置。服务读取 `<CODEX_HOME>/config.toml` 首个 TOML 节之前的顶层 `model`、`model_reasoning_effort` 来显示有效值；仍缺失的字段在任务记录中显示为 `default`。`CODEX_HOME` 缺省为用户主目录下的 `.codex`。审查任务会记录解析出的默认值，但 `codex_review` 构造的 CLI 命令没有传入模型或推理级别参数。
 

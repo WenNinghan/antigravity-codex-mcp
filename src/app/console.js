@@ -1,5 +1,6 @@
-import { App, applyDocumentTheme } from '@modelcontextprotocol/ext-apps';
+import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import { escapeHtml, renderDiffHtml, renderMarkdown, toFileUri } from './renderer.js';
 
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
@@ -7,20 +8,32 @@ const state = {
   overview: null,
   knownWorkbookIds: new Set(),
   knownJobIds: new Set(),
-  selectedEntry: null, // { kind: 'workbook' | 'group' | 'job', id: string }
+  selectedEntry: null, // { kind: 'workbook' | 'group' | 'job' | 'native_thread', id: string }
   selectedWorkbookDetail: null,
   groupJobDetails: new Map(), // job_id -> detail
   selectedJobDetail: null,
+  selectedNativeThread: null,
+  nativeThreads: [],
+  nativeThreadsLoaded: false,
+  sessionTab: 'mcp', // 'mcp' | 'native'
   cellOverrides: new Map(), // `${entryKey}:${cellId}` -> boolean (expanded?)
   goalExpanded: false,
   promptExpanded: false,
+  compactMode: false,
   expandedOutputs: new Set(),
   expandedThinks: new Set(),
+  expandedDiffs: new Set(), // job_id -> diff drawer open
+  jobDiffCache: new Map(), // job_id -> { diff, loading, error, source }
+  imageCache: new Map(), // path -> { data_uri, error }
+  imageInFlight: new Set(),
   viewMode: 'cli', // 'cli' | 'raw'
   rawStepId: null,
-  openPopover: null, // null | 'sessions' | 'models'
+  openPopover: null, // null | 'sessions' | 'models' | 'diag'
   search: '',
   routingDirty: false,
+  composerBusy: false,
+  doctorOutput: null,
+  doctorLoading: false,
   refreshInFlight: false,
   refreshTimer: null,
   pendingScrollToBottom: false,
@@ -28,21 +41,12 @@ const state = {
   canUpdateContext: false,
 };
 
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function showToast(msg) {
   const el = document.getElementById('toast');
   if (!el) return;
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2000);
+  setTimeout(() => el.classList.remove('show'), 2200);
 }
 
 async function copyText(text) {
@@ -83,191 +87,9 @@ function formatRelTime(ms) {
 function formatTok(n) {
   const v = Number(n ?? 0);
   if (!Number.isFinite(v)) return '0';
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
   if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
   return String(v);
-}
-
-function toFileUri(rawPath) {
-  if (!rawPath) return null;
-  const trimmed = rawPath.trim();
-  if (/^file:\/\//i.test(trimmed)) return trimmed;
-  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
-    const normalized = trimmed.replace(/\\/g, '/').replace(/#L\d+(?:-L\d+)?$/i, '');
-    return `file:///${encodeURI(normalized).replace(/#/g, '%23')}`;
-  }
-  return null;
-}
-
-function renderInline(rawText) {
-  const tokens = [];
-  const pushToken = (html) => {
-    const key = `\u0000T${tokens.length}\u0000`;
-    tokens.push(html);
-    return key;
-  };
-
-  let src = String(rawText ?? '');
-  src = src.replace(/`([^`\n]+)`/g, (_, code) =>
-    pushToken(`<code class="inline-code">${escapeHtml(code)}</code>`)
-  );
-  src = src.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
-    const safeLabel = escapeHtml(label);
-    if (/^https?:\/\//i.test(href)) {
-      return pushToken(
-        `<a href="#" class="ext-link" data-ext-url="${escapeHtml(href)}">${safeLabel}</a>`
-      );
-    }
-    const fileUri = toFileUri(href);
-    if (fileUri) {
-      return pushToken(
-        `<button type="button" class="file-link" data-file-uri="${escapeHtml(fileUri)}" title="在 Antigravity 中打开 ${escapeHtml(href)}">${safeLabel}</button>`
-      );
-    }
-    return pushToken(`<code class="inline-code">${safeLabel}</code>`);
-  });
-
-  let escaped = escapeHtml(src);
-  escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  escaped = escaped.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-  escaped = escaped.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
-
-  return escaped.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || '');
-}
-
-function parseTableRow(line) {
-  let s = line.trim();
-  if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|')) s = s.slice(0, -1);
-  return s.split('|').map((cell) => cell.trim());
-}
-
-function isTableSeparator(line) {
-  const cells = parseTableRow(line);
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
-}
-
-function renderMarkdown(mdText) {
-  const normalized = String(mdText ?? '').replace(/\r\n/g, '\n');
-  if (!normalized.trim()) return '';
-
-  const codeBlocks = [];
-  const withPlaceholders = normalized.replace(
-    /```([A-Za-z0-9_-]*)\n([\s\S]*?)```/g,
-    (_, lang, code) => {
-      const idx = codeBlocks.length;
-      const langBadge = lang ? `<div class="code-lang">${escapeHtml(lang)}</div>` : '';
-      codeBlocks.push(
-        `<div class="code-block">${langBadge}<pre><code>${escapeHtml(code.replace(/\n$/, ''))}</code></pre></div>`
-      );
-      return `\n\u0001CODEBLOCK_${idx}\u0001\n`;
-    }
-  );
-
-  const lines = withPlaceholders.split('\n');
-  const html = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    const cbMatch = /^\u0001CODEBLOCK_(\d+)\u0001$/.exec(trimmed);
-    if (cbMatch) {
-      html.push(codeBlocks[Number(cbMatch[1])]);
-      i++;
-      continue;
-    }
-
-    const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
-    if (hMatch) {
-      const level = hMatch[1].length;
-      html.push(`<h${level}>${renderInline(hMatch[2])}</h${level}>`);
-      i++;
-      continue;
-    }
-
-    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
-      html.push('<hr />');
-      i++;
-      continue;
-    }
-
-    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      const headers = parseTableRow(lines[i]);
-      i += 2;
-      const rows = [];
-      while (i < lines.length && lines[i].trim().includes('|')) {
-        rows.push(parseTableRow(lines[i]));
-        i++;
-      }
-      const th = headers.map((c) => `<th>${renderInline(c)}</th>`).join('');
-      const trs = rows
-        .map(
-          (r) =>
-            `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] ?? '')}</td>`).join('')}</tr>`
-        )
-        .join('');
-      html.push(`<div class="table-wrap"><table><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table></div>`);
-      continue;
-    }
-
-    if (trimmed.startsWith('>')) {
-      const quoteLines = [];
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
-        i++;
-      }
-      html.push(`<blockquote>${quoteLines.map((l) => renderInline(l)).join('<br />')}</blockquote>`);
-      continue;
-    }
-
-    if (/^[-*]\s+/.test(trimmed)) {
-      const items = [];
-      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-        items.push(`<li>${renderInline(lines[i].trim().replace(/^[-*]\s+/, ''))}</li>`);
-        i++;
-      }
-      html.push(`<ul>${items.join('')}</ul>`);
-      continue;
-    }
-
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(`<li>${renderInline(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
-        i++;
-      }
-      html.push(`<ol>${items.join('')}</ol>`);
-      continue;
-    }
-
-    const paraLines = [];
-    while (i < lines.length) {
-      const t = lines[i].trim();
-      if (
-        !t ||
-        /^\u0001CODEBLOCK_\d+\u0001$/.test(t) ||
-        /^(#{1,4})\s+/.test(t) ||
-        /^(-{3,}|\*{3,})$/.test(t) ||
-        t.startsWith('>') ||
-        /^[-*]\s+/.test(t) ||
-        /^\d+\.\s+/.test(t) ||
-        (t.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
-      ) {
-        break;
-      }
-      paraLines.push(renderInline(t));
-      i++;
-    }
-    if (paraLines.length > 0) {
-      html.push(`<p>${paraLines.join('<br />')}</p>`);
-    }
-  }
-
-  return html.join('');
 }
 
 function parseToolResultPayload(result) {
@@ -286,7 +108,7 @@ function parseToolResultPayload(result) {
   return null;
 }
 
-const app = new App({ name: 'codex-executor-console', version: '3.0.0' }, {});
+const app = new App({ name: 'codex-executor-console', version: '4.0.0' }, {});
 
 async function callAppTool(name, args = {}) {
   const res = await app.callServerTool({ name, arguments: args });
@@ -388,6 +210,8 @@ function applyOverviewPayload(ov) {
   renderTopBar();
   renderSessionList();
   renderModelPopover();
+  renderDiagPopover();
+  renderComposerBar();
 }
 
 function getEntryKey() {
@@ -417,6 +241,20 @@ function resolveCurrentSummary() {
     return { kind: 'group', title: grp.group, status, tag: `${(grp.jobs || []).length}步` };
   }
 
+  if (sel.kind === 'native_thread') {
+    const th =
+      state.selectedNativeThread?.thread_id === sel.id
+        ? state.selectedNativeThread
+        : (state.nativeThreads || []).find((t) => t.id === sel.id);
+    if (!th) return null;
+    return {
+      kind: 'native_thread',
+      title: th.title || th.preview || th.id,
+      status: 'completed',
+      tag: 'CLI',
+    };
+  }
+
   const job =
     state.selectedJobDetail?.job_id === sel.id
       ? state.selectedJobDetail
@@ -436,6 +274,10 @@ function renderTopBar() {
   const stopBtn = document.getElementById('stop-job-btn');
   const modelBtn = document.getElementById('model-picker-btn');
   const rawBtn = document.getElementById('raw-toggle-btn');
+  const collapseBtn = document.getElementById('collapse-cmds-btn');
+  const engineLabelEl = document.getElementById('engine-label');
+  const engineDotEl = document.getElementById('engine-dot');
+  const nativeTabBtn = document.getElementById('native-threads-tab');
 
   if (cur) {
     if (dotEl) dotEl.className = `dot ${cur.status || 'interrupted'}`;
@@ -469,12 +311,29 @@ function renderTopBar() {
     stopBtn.classList.toggle('hidden', !canStop);
   }
 
+  if (engineLabelEl && ov) {
+    const eng = ov.engine || { active: 'exec', fallbackReason: null };
+    engineLabelEl.textContent = eng.active === 'app-server' ? 'app-server' : 'exec';
+    if (engineDotEl) {
+      engineDotEl.className = `dot ${eng.fallbackReason ? 'queued' : 'completed'}`;
+    }
+    if (nativeTabBtn) {
+      nativeTabBtn.classList.toggle('hidden', eng.active !== 'app-server');
+    }
+  }
+
   if (modelBtn && ov) {
     const routing = ov.routing || {};
     const def = ov.modelsCatalog?.codex_config_defaults || {};
     const effModel = routing.defaultModel || def.model || 'default';
     const effEffort = routing.defaultReasoningEffort || def.reasoning_effort || '';
-    modelBtn.textContent = effEffort ? `${effModel} · ${effEffort}` : effModel;
+    const effTier = routing.defaultServiceTier || def.service_tier || 'default';
+    const tierSuffix = effTier === 'fast' || effTier === 'ultrafast' ? ' ⚡' : '';
+    modelBtn.textContent = (effEffort ? `${effModel} · ${effEffort}` : effModel) + tierSuffix;
+  }
+
+  if (collapseBtn) {
+    collapseBtn.classList.toggle('active', state.compactMode);
   }
 
   if (rawBtn) {
@@ -488,6 +347,38 @@ function renderSessionList() {
   if (!listEl || !ov) return;
 
   const q = state.search.trim().toLowerCase();
+
+  if (state.sessionTab === 'native') {
+    const threads = Array.isArray(state.nativeThreads) ? state.nativeThreads : [];
+    const matched = threads.filter(
+      (t) => !q || `${t.title || ''} ${t.preview || ''} ${t.cwd || ''} ${t.id || ''}`.toLowerCase().includes(q)
+    );
+    if (!state.nativeThreadsLoaded) {
+      listEl.innerHTML = '<div style="padding:16px;text-align:center;color:var(--ink-muted);font-size:12px;">正在加载本机 Codex 会话...</div>';
+      return;
+    }
+    if (matched.length === 0) {
+      listEl.innerHTML = '<div style="padding:16px;text-align:center;color:var(--ink-muted);font-size:12px;">暂无匹配的本机 Codex 会话</div>';
+      return;
+    }
+    listEl.innerHTML = `<div><div class="pop-section-label">本机 Codex CLI / Desktop 历史 (${matched.length})</div>${matched
+      .map((t) => {
+        const active =
+          state.selectedEntry?.kind === 'native_thread' && state.selectedEntry.id === t.id ? 'active' : '';
+        const meta = [t.model || '', formatRelTime(t.updated_at_ms || t.created_at_ms)]
+          .filter(Boolean)
+          .join(' · ');
+        return `
+          <button type="button" class="pop-item ${active}" data-entry-kind="native_thread" data-entry-id="${escapeHtml(t.id)}">
+            <span class="dot completed"></span>
+            <span class="pop-item-name">${escapeHtml(t.title || t.preview || t.id)}</span>
+            <span class="pop-item-meta">${escapeHtml(meta)}</span>
+          </button>`;
+      })
+      .join('')}</div>`;
+    return;
+  }
+
   const workbooks = Array.isArray(ov.workbooks) ? ov.workbooks : [];
   const wbOwnedGroups = new Set(workbooks.map((w) => w.group).filter(Boolean));
   const groups = (ov.groups || []).filter((g) => !wbOwnedGroups.has(g.group));
@@ -588,6 +479,12 @@ function renderModelPopover() {
     effortSelect.value = routing.defaultReasoningEffort || '';
   }
 
+  const tierSelect = document.getElementById('default-tier-select');
+  if (tierSelect) {
+    tierSelect.options[0].textContent = `继承 (${codexDef.service_tier || 'default'})`;
+    tierSelect.value = routing.defaultServiceTier || '';
+  }
+
   const presetsEl = document.getElementById('preset-chips');
   if (presetsEl) {
     const presets = routing.presets || {};
@@ -600,6 +497,71 @@ function renderModelPopover() {
           </button>`
       )
       .join('');
+  }
+}
+
+function renderDiagPopover() {
+  const ov = state.overview;
+  if (!ov) return;
+  const eng = ov.engine || { active: 'exec', mode: 'auto', fallbackReason: null };
+  const eco = ov.ecosystem || { plugins: [], mcp_servers: [] };
+  const tier = ov.routing?.defaultServiceTier || ov.modelsCatalog?.codex_config_defaults?.service_tier || 'default';
+
+  const engEl = document.getElementById('diag-engine');
+  const verEl = document.getElementById('diag-cli-ver');
+  const tierEl = document.getElementById('diag-tier');
+  const accRow = document.getElementById('diag-account-row');
+  const accEl = document.getElementById('diag-account');
+  const fbRow = document.getElementById('diag-fallback-row');
+  const fbReason = document.getElementById('diag-fallback-reason');
+  const pCount = document.getElementById('diag-plugin-count');
+  const pList = document.getElementById('diag-plugins');
+  const mCount = document.getElementById('diag-mcp-count');
+  const mList = document.getElementById('diag-mcps');
+  const docOut = document.getElementById('diag-doctor-out');
+
+  if (engEl) engEl.textContent = `${eng.active} (${eng.mode || 'auto'})`;
+  if (verEl) verEl.textContent = ov.codex?.version || 'unknown';
+  if (tierEl) tierEl.textContent = tier;
+  if (accRow && accEl) {
+    const accParts = [];
+    if (eng.account?.authMode) {
+      accParts.push(eng.account.planType ? `${eng.account.authMode} · ${eng.account.planType}` : eng.account.authMode);
+    }
+    if (typeof eng.rateLimits?.primary?.usedPercent === 'number') {
+      accParts.push(`已用 ${eng.rateLimits.primary.usedPercent}%`);
+    }
+    accRow.classList.toggle('hidden', accParts.length === 0);
+    if (accParts.length > 0) accEl.textContent = accParts.join(' · ');
+  }
+  if (fbRow && fbReason) {
+    fbRow.classList.toggle('hidden', !eng.fallbackReason);
+    if (eng.fallbackReason) fbReason.textContent = eng.fallbackReason;
+  }
+  const plugins = Array.isArray(eco.plugins) ? eco.plugins : [];
+  const mcps = Array.isArray(eco.mcp_servers) ? eco.mcp_servers : [];
+  if (pCount) pCount.textContent = String(plugins.length);
+  if (pList) {
+    pList.innerHTML = plugins.length
+      ? plugins.map((p) => `<span class="diag-chip">${escapeHtml(p.split('@')[0])}</span>`).join('')
+      : '<span style="font-size:11px;color:var(--ink-muted);">未检测到启用插件</span>';
+  }
+  if (mCount) mCount.textContent = String(mcps.length);
+  if (mList) {
+    mList.innerHTML = mcps.length
+      ? mcps.map((m) => `<span class="diag-chip">${escapeHtml(m)}</span>`).join('')
+      : '<span style="font-size:11px;color:var(--ink-muted);">无外部 MCP</span>';
+  }
+  if (docOut) {
+    if (state.doctorLoading) {
+      docOut.textContent = '正在运行 codex doctor...';
+      docOut.classList.remove('hidden');
+    } else if (state.doctorOutput) {
+      docOut.textContent = state.doctorOutput;
+      docOut.classList.remove('hidden');
+    } else {
+      docOut.classList.add('hidden');
+    }
   }
 }
 
@@ -654,7 +616,7 @@ function getTranscriptItems(d) {
   });
 }
 
-function renderCliItem(item, jobId, idx) {
+function renderCliItem(item, jobId, idx, baseCwd = '') {
   if (item.kind === 'command') {
     const isRunning = item.status === 'running';
     const ok = item.exit_code === 0 || item.exit_code === null;
@@ -665,16 +627,18 @@ function renderCliItem(item, jobId, idx) {
 
     let outHtml = '';
     const rawOut = String(item.output || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
-    if (rawOut.trim()) {
+    const key = `${jobId}:${idx}`;
+    const isExpanded = state.expandedOutputs.has(key);
+    if (rawOut.trim() && (!state.compactMode || !ok || isExpanded)) {
       const lines = rawOut.split('\n');
-      const key = `${jobId}:${idx}`;
-      const isExpanded = state.expandedOutputs.has(key);
       const needsClamp = lines.length > 10;
       const shownText = needsClamp && !isExpanded ? lines.slice(0, 8).join('\n') : rawOut;
       const toggleBtn = needsClamp
         ? `<button type="button" class="inline-link-btn" data-expand-out="${escapeHtml(key)}">${isExpanded ? '收起输出' : `… 展开其余 ${lines.length - 8} 行`}</button>`
         : '';
       outHtml = `<div class="cli-step-out-wrap"><pre class="cli-step-out">${escapeHtml(shownText)}</pre>${toggleBtn}</div>`;
+    } else if (rawOut.trim() && state.compactMode && ok) {
+      outHtml = `<div class="cli-step-out-wrap"><button type="button" class="inline-link-btn" data-expand-out="${escapeHtml(key)}">展开命令输出</button></div>`;
     }
 
     return `
@@ -691,20 +655,26 @@ function renderCliItem(item, jobId, idx) {
 
   if (item.kind === 'file_change') {
     const changes = Array.isArray(item.changes) ? item.changes : [];
+    let headHtml;
     if (changes.length === 0) {
-      return `<div class="cli-file"><span class="cli-bullet ok">•</span><span class="cli-verb">Edited</span><span>${escapeHtml(item.summary || 'workspace files')}</span></div>`;
+      headHtml = `<div class="cli-file"><span class="cli-bullet ok">•</span><span class="cli-verb">Edited</span><span>${escapeHtml(item.summary || 'workspace files')}</span></div>`;
+    } else {
+      const links = changes
+        .map((ch) => {
+          const p = ch?.path || ch?.file || '';
+          const prefix = ch?.kind ? `${ch.kind} ` : '';
+          const uri = toFileUri(p, baseCwd);
+          return uri
+            ? `<button type="button" class="file-link" data-file-uri="${escapeHtml(uri)}">${escapeHtml(prefix + p)}</button>`
+            : `<span>${escapeHtml(prefix + p)}</span>`;
+        })
+        .join(' ');
+      headHtml = `<div class="cli-file"><span class="cli-bullet ok">•</span><span class="cli-verb">Edited</span>${links}</div>`;
     }
-    const links = changes
-      .map((ch) => {
-        const p = ch?.path || ch?.file || '';
-        const prefix = ch?.kind ? `${ch.kind} ` : '';
-        const uri = toFileUri(p);
-        return uri
-          ? `<button type="button" class="file-link" data-file-uri="${escapeHtml(uri)}">${escapeHtml(prefix + p)}</button>`
-          : `<span>${escapeHtml(prefix + p)}</span>`;
-      })
-      .join(' ');
-    return `<div class="cli-file"><span class="cli-bullet ok">•</span><span class="cli-verb">Edited</span>${links}</div>`;
+    if (item.diff && item.diff.trim() && !state.compactMode) {
+      return `${headHtml}<details class="sc-raw" style="margin:2px 0 4px 13px;"><summary>查看本次补丁 Diff</summary>${renderDiffHtml(item.diff, { baseCwd })}</details>`;
+    }
+    return headHtml;
   }
 
   if (item.kind === 'reasoning') {
@@ -715,7 +685,7 @@ function renderCliItem(item, jobId, idx) {
     return `
       <div class="cli-think" data-expand-think="${escapeHtml(key)}" title="点击切换完整思考摘要">
         <span class="cli-bullet">◦</span>
-        <div class="cli-think-text ${isExpanded ? '' : 'clamped'}">${escapeHtml(txt)}</div>
+        <div class="cli-think-text md-prose ${isExpanded ? '' : 'clamped'}">${renderMarkdown(txt, { baseCwd })}</div>
       </div>`;
   }
 
@@ -723,8 +693,117 @@ function renderCliItem(item, jobId, idx) {
     return `
       <div class="cli-msg">
         <span class="cli-bullet">•</span>
-        <div class="cli-msg-body md-prose">${renderMarkdown(item.text || '')}</div>
+        <div class="cli-msg-body md-prose">${renderMarkdown(item.text || '', { baseCwd })}</div>
       </div>`;
+  }
+
+  if (item.kind === 'mcp_tool_call') {
+    const isRun = item.status === 'running';
+    const isFail = item.status === 'failed' || Boolean(item.error);
+    const meta = [
+      isRun ? 'running⋯' : isFail ? 'failed' : 'ok',
+      item.elapsed_ms ? `${(item.elapsed_ms / 1000).toFixed(1)}s` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const detailsParts = [];
+    if (item.arguments_preview) {
+      detailsParts.push(`<div style="color:var(--ink-muted);font-size:11px;">入参：</div><pre class="cli-step-out">${escapeHtml(item.arguments_preview)}</pre>`);
+    }
+    if (item.error) {
+      detailsParts.push(`<div class="cli-err" style="margin:4px 0 0;">${escapeHtml(item.error)}</div>`);
+    } else if (item.result_preview) {
+      detailsParts.push(`<div style="color:var(--ink-muted);font-size:11px;margin-top:4px;">返回：</div><pre class="cli-step-out">${escapeHtml(item.result_preview)}</pre>`);
+    }
+    const body = detailsParts.length
+      ? `<details class="sc-raw"><summary>展开 MCP 调用详情</summary><div style="margin-top:4px;">${detailsParts.join('')}</div></details>`
+      : '';
+    return `
+      <div class="cli-rich-card kind-mcp ${isFail ? 'failed' : ''}">
+        <div class="cli-rich-head">
+          <span class="cli-rich-title">⚙ MCP · ${escapeHtml(item.server || 'mcp')}.${escapeHtml(item.tool || 'tool')}</span>
+          <span class="cli-rich-meta">${escapeHtml(meta)}</span>
+        </div>
+        ${body}
+      </div>`;
+  }
+
+  if (item.kind === 'web_search') {
+    const sources = Array.isArray(item.sources) ? item.sources : [];
+    const srcHtml =
+      sources.length > 0
+        ? `<div class="cli-search-sources">${sources
+            .map((s) =>
+              s.url && /^https?:\/\//i.test(s.url)
+                ? `<a href="#" class="cli-search-chip ext-link" data-ext-url="${escapeHtml(s.url)}" title="${escapeHtml(s.url)}">${escapeHtml(s.title || s.url)}</a>`
+                : `<span class="cli-search-chip">${escapeHtml(s.title || s.url)}</span>`
+            )
+            .join('')}</div>`
+        : '';
+    return `
+      <div class="cli-rich-card kind-search">
+        <div class="cli-rich-head">
+          <span class="cli-rich-title">🔍 Web Search · ${escapeHtml(item.query || '检索中...')}</span>
+          <span class="cli-rich-meta">${item.status === 'running' ? '检索中⋯' : `${sources.length} 来源`}</span>
+        </div>
+        ${srcHtml}
+      </div>`;
+  }
+
+  if (item.kind === 'plan') {
+    const steps = Array.isArray(item.steps) ? item.steps : [];
+    const doneCnt = steps.filter((s) => s.status === 'completed').length;
+    const listHtml =
+      steps.length > 0
+        ? `<ul class="cli-plan-list">${steps
+            .map((s) => {
+              const glyph = s.status === 'completed' ? '✓' : s.status === 'in_progress' ? '●' : '○';
+              const cls = s.status === 'completed' ? 'done' : s.status === 'in_progress' ? 'active' : '';
+              return `<li class="${cls}"><span class="mono">${glyph}</span><span>${escapeHtml(s.step)}</span></li>`;
+            })
+            .join('')}</ul>`
+        : item.text
+          ? `<div class="md-prose" style="font-size:12.5px;">${renderMarkdown(item.text, { baseCwd })}</div>`
+          : '';
+    return `
+      <div class="cli-rich-card kind-plan">
+        <div class="cli-rich-head">
+          <span class="cli-rich-title">📋 执行计划${item.explanation ? ` · ${escapeHtml(item.explanation)}` : ''}</span>
+          <span class="cli-rich-meta">${steps.length > 0 ? `${doneCnt}/${steps.length}` : ''}</span>
+        </div>
+        ${listHtml}
+      </div>`;
+  }
+
+  if (item.kind === 'subagent') {
+    return `
+      <div class="cli-rich-card kind-subagent">
+        <div class="cli-rich-head">
+          <span class="cli-rich-title">🧩 Sub-Agent · ${escapeHtml(item.label || 'worker')} (${escapeHtml(item.action || 'run')})</span>
+          <span class="cli-rich-meta">${item.status === 'running' ? '运行中⋯' : '完成'}</span>
+        </div>
+        ${item.summary ? `<div style="color:var(--ink-2);font-size:12px;">${escapeHtml(item.summary)}</div>` : ''}
+      </div>`;
+  }
+
+  if (item.kind === 'image') {
+    const label = item.mode === 'generate' ? '生成图片' : '查看图片';
+    const caption = item.prompt || item.path || label;
+    if (item.data_uri) {
+      return `<figure class="md-img-wrap"><img class="md-img" src="${escapeHtml(item.data_uri)}" alt="${escapeHtml(caption)}" /><figcaption>🖼 ${escapeHtml(label)}：${escapeHtml(caption)}</figcaption></figure>`;
+    }
+    if (item.path) {
+      return `<figure class="md-img-wrap md-img-pending" data-local-img="${escapeHtml(item.path)}" data-img-alt="${escapeHtml(caption)}" data-img-job="${escapeHtml(jobId || '')}"><div class="md-img-placeholder">🖼 ${escapeHtml(label)}：正在加载 ${escapeHtml(item.path)}</div><figcaption>${escapeHtml(caption)}</figcaption></figure>`;
+    }
+    return `<div class="cli-rich-card"><div class="cli-rich-head"><span class="cli-rich-title">🖼 ${escapeHtml(label)}</span></div>${item.prompt ? `<div>${escapeHtml(item.prompt)}</div>` : ''}</div>`;
+  }
+
+  if (item.kind === 'compaction') {
+    return `<div class="cli-compaction">${escapeHtml(item.text || '上下文已自动压缩')}</div>`;
+  }
+
+  if (item.kind === 'review_mode') {
+    return `<div class="cli-compaction">${escapeHtml(item.text || (item.entered ? '进入代码审查模式' : '退出代码审查模式'))}</div>`;
   }
 
   if (item.kind === 'error') {
@@ -743,6 +822,93 @@ function renderCliItem(item, jobId, idx) {
   }
 
   return '';
+}
+
+function renderPendingApprovalBanner(detail) {
+  const ap = detail?.pending_approval;
+  if (!ap) return '';
+  if (ap.kind === 'user_input' && Array.isArray(ap.questions) && ap.questions.length > 0) {
+    const qHtml = ap.questions
+      .map(
+        (q, i) => `
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            <div style="font-size:12px;color:var(--ink);">${escapeHtml(q.header ? `[${q.header}] ` : '')}${escapeHtml(q.question || q.prompt || '')}</div>
+            <input type="text" class="approval-note-input" data-ap-answer-id="${escapeHtml(q.id || String(i))}" placeholder="输入回答..." />
+          </div>`
+      )
+      .join('');
+    return `
+      <div class="approval-banner" data-approval-req="${escapeHtml(ap.request_id)}">
+        <div class="approval-banner-head"><span>❓ Codex 等待你的输入</span></div>
+        ${qHtml}
+        <div class="approval-banner-row">
+          <button type="button" class="approval-btn primary" data-live-approval="answer" data-approval-job="${escapeHtml(detail.job_id)}" data-approval-id="${escapeHtml(ap.request_id)}">提交回答</button>
+          <button type="button" class="approval-btn danger" data-live-approval="decline" data-approval-job="${escapeHtml(detail.job_id)}" data-approval-id="${escapeHtml(ap.request_id)}">取消</button>
+        </div>
+      </div>`;
+  }
+
+  const label = ap.kind === 'file_change' ? '文件修改审批' : '命令执行审批';
+  const detailLine = ap.command || ap.reason || ap.summary || '';
+  return `
+    <div class="approval-banner" data-approval-req="${escapeHtml(ap.request_id)}">
+      <div class="approval-banner-head"><span>⏸ Codex 请求${label}</span></div>
+      ${detailLine ? `<pre class="cli-step-out">${escapeHtml(detailLine)}</pre>` : ''}
+      <div class="approval-banner-row">
+        <button type="button" class="approval-btn primary" data-live-approval="accept" data-approval-job="${escapeHtml(detail.job_id)}" data-approval-id="${escapeHtml(ap.request_id)}">允许本次</button>
+        <button type="button" class="approval-btn" data-live-approval="acceptForSession" data-approval-job="${escapeHtml(detail.job_id)}" data-approval-id="${escapeHtml(ap.request_id)}">本会话允许</button>
+        <button type="button" class="approval-btn danger" data-live-approval="decline" data-approval-job="${escapeHtml(detail.job_id)}" data-approval-id="${escapeHtml(ap.request_id)}">拒绝</button>
+      </div>
+    </div>`;
+}
+
+function renderFilesDiffBar(detail) {
+  if (!detail) return '';
+  const files = Array.isArray(detail.changed_files) ? detail.changed_files : [];
+  const hasDiff = files.length > 0 || Boolean(detail.git_diff_stat) || Boolean(detail.has_live_diff);
+  if (!hasDiff) return '';
+
+  const baseCwd = detail.target_cwd || detail.cwd || '';
+  const isOpen = state.expandedDiffs.has(detail.job_id);
+  const cached = state.jobDiffCache.get(detail.job_id);
+
+  const chips = files
+    .slice(0, 12)
+    .map((f) => {
+      const uri = toFileUri(f, baseCwd);
+      return uri
+        ? `<button type="button" class="file-chip" data-file-uri="${escapeHtml(uri)}" title="在 Antigravity 中打开 ${escapeHtml(f)}">${escapeHtml(f)}</button>`
+        : `<span class="file-chip">${escapeHtml(f)}</span>`;
+    })
+    .join('');
+  const moreTag = files.length > 12 ? `<span class="cli-rich-meta">+${files.length - 12}</span>` : '';
+
+  let bodyHtml = '';
+  if (isOpen) {
+    if (cached?.loading) {
+      bodyHtml = '<div style="font-size:12px;color:var(--ink-muted);">正在加载彩色 Diff...</div>';
+    } else if (cached?.error) {
+      bodyHtml = `<div class="cli-err">${escapeHtml(cached.error)}</div>`;
+    } else if (cached?.diff) {
+      bodyHtml = renderDiffHtml(cached.diff, { baseCwd, showCopy: true });
+    } else if (detail.git_diff_stat) {
+      bodyHtml = `<pre class="cli-step-out">${escapeHtml(detail.git_diff_stat)}</pre>`;
+    } else {
+      bodyHtml = '<div style="font-size:12px;color:var(--ink-muted);">当前工作区暂无可展示的 Git Diff 片段</div>';
+    }
+  }
+
+  return `
+    <div class="files-diff-bar">
+      <div class="files-diff-head">
+        <div class="files-chip-list">
+          <span class="files-diff-label">变更文件 (${files.length})</span>
+          ${chips}${moreTag}
+        </div>
+        <button type="button" class="inline-link-btn" style="margin-top:0;" data-toggle-diff="${escapeHtml(detail.job_id)}">${isOpen ? '收起 Diff ▴' : '查看彩色 Diff ▾'}</button>
+      </div>
+      ${bodyHtml}
+    </div>`;
 }
 
 function buildRawText(d) {
@@ -764,6 +930,7 @@ function renderJobStreamBody(detail, { includePrompt = false } = {}) {
     return '<div style="color:var(--ink-muted);font-size:12.5px;">正在加载输出流...</div>';
   }
 
+  const baseCwd = detail.target_cwd || detail.cwd || '';
   let promptHtml = '';
   if (includePrompt && detail.prompt) {
     const longPrompt = detail.prompt.length > 260 || detail.prompt.split('\n').length > 4;
@@ -774,19 +941,59 @@ function renderJobStreamBody(detail, { includePrompt = false } = {}) {
       </div>`;
   }
 
+  const approvalHtml = renderPendingApprovalBanner(detail);
   const items = getTranscriptItems(detail);
-  const blocks = items.map((it, idx) => renderCliItem(it, detail.job_id, idx)).filter(Boolean).join('');
+  const blocks = items.map((it, idx) => renderCliItem(it, detail.job_id, idx, baseCwd)).filter(Boolean).join('');
   const workingLine =
     detail.status === 'running'
       ? `<div class="cli-working-line"><span class="dot running"></span><span>Working (${escapeHtml(detail.elapsed_sec ?? 0)}s)...</span></div>`
       : '';
+  const filesDiffHtml = renderFilesDiffBar(detail);
 
   return `
     ${promptHtml}
+    ${approvalHtml}
     <div class="cli-stream">
       ${blocks || (detail.status !== 'running' ? '<div style="color:var(--ink-muted);font-size:12.5px;">（无输出内容）</div>' : '')}
       ${workingLine}
-    </div>`;
+    </div>
+    ${filesDiffHtml}`;
+}
+
+function hydrateLocalImages() {
+  const placeholders = document.querySelectorAll('.md-img-pending[data-local-img]');
+  const activeCtx = resolveActiveJobContext();
+  for (const fig of placeholders) {
+    const imgPath = fig.getAttribute('data-local-img');
+    const alt = fig.getAttribute('data-img-alt') || '';
+    const jobId = fig.getAttribute('data-img-job') || activeCtx?.jobId || null;
+    if (!imgPath) continue;
+
+    const cached = state.imageCache.get(imgPath);
+    if (cached) {
+      fig.classList.remove('md-img-pending');
+      if (cached.data_uri) {
+        fig.innerHTML = `<img class="md-img" src="${escapeHtml(cached.data_uri)}" alt="${escapeHtml(alt)}" />${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}`;
+      } else {
+        fig.innerHTML = `<div class="md-img-placeholder">🖼 图片不可预览 (${escapeHtml(cached.error || '无法读取')})</div>`;
+      }
+      continue;
+    }
+
+    if (state.imageInFlight.has(imgPath)) continue;
+    state.imageInFlight.add(imgPath);
+    callAppTool('codex_app_read_image', { path: imgPath, ...(jobId ? { job_id: jobId } : {}) })
+      .then((res) => {
+        state.imageCache.set(imgPath, { data_uri: res?.data_uri || '' });
+      })
+      .catch((err) => {
+        state.imageCache.set(imgPath, { error: err?.message || 'read failed' });
+      })
+      .finally(() => {
+        state.imageInFlight.delete(imgPath);
+        hydrateLocalImages();
+      });
+  }
 }
 
 function computeDefaultExpandedSet(cells) {
@@ -1031,6 +1238,127 @@ function buildActiveWorkbookView() {
   return null;
 }
 
+function resolveActiveJobContext() {
+  const sel = state.selectedEntry;
+  if (!sel) return null;
+  if (sel.kind === 'job' && state.selectedJobDetail) {
+    const d = state.selectedJobDetail;
+    return {
+      jobId: d.job_id,
+      sessionId: d.session_id || null,
+      status: d.status,
+      cwd: d.target_cwd || d.cwd || '',
+      group: d.group || '默认任务组',
+      taskName: d.task_name || d.job_id,
+    };
+  }
+  if (sel.kind === 'native_thread' && state.selectedNativeThread) {
+    const th = state.selectedNativeThread;
+    return {
+      jobId: null,
+      sessionId: th.thread_id || sel.id,
+      status: 'completed',
+      cwd: th.cwd || '',
+      group: '本机 Codex 接管',
+      taskName: th.title || sel.id,
+    };
+  }
+  const wbView = buildActiveWorkbookView();
+  if (wbView?.cells?.length) {
+    const runningCell = wbView.cells.find((c) => c.status === 'running' && c.job_detail);
+    const target =
+      runningCell ||
+      [...wbView.cells].reverse().find((c) => c.job_detail?.session_id) ||
+      [...wbView.cells].reverse().find((c) => c.job_detail);
+    if (target?.job_detail) {
+      const d = target.job_detail;
+      return {
+        jobId: d.job_id,
+        sessionId: d.session_id || null,
+        status: d.status,
+        cwd: d.target_cwd || d.cwd || '',
+        group: d.group || wbView.title || '默认任务组',
+        taskName: d.task_name || target.title,
+      };
+    }
+  }
+  return null;
+}
+
+function renderComposerBar() {
+  const bar = document.getElementById('composer-bar');
+  const tag = document.getElementById('composer-mode-tag');
+  const input = document.getElementById('composer-input');
+  const sendBtn = document.getElementById('composer-send-btn');
+  const forkBtn = document.getElementById('composer-fork-btn');
+  const reviewBtn = document.getElementById('composer-review-btn');
+  if (!bar || !tag || !input || !sendBtn) return;
+
+  const ctx = resolveActiveJobContext();
+  if (!ctx || (!ctx.sessionId && ctx.status !== 'running' && !ctx.cwd)) {
+    bar.classList.add('hidden');
+    return;
+  }
+
+  bar.classList.remove('hidden');
+  const isRunning = ctx.status === 'running';
+  const canSteer = isRunning && Boolean(ctx.jobId || ctx.sessionId);
+  const canResume = !isRunning && Boolean(ctx.sessionId);
+
+  if (canSteer) {
+    tag.textContent = 'Steer';
+    tag.className = 'composer-mode-tag steer';
+    input.placeholder = '输入中途纠偏指示，回车即时发给运行中的 Codex...';
+    input.disabled = state.composerBusy;
+    sendBtn.textContent = state.composerBusy ? '...' : '纠偏';
+    sendBtn.disabled = state.composerBusy;
+  } else if (canResume) {
+    tag.textContent = '追问';
+    tag.className = 'composer-mode-tag';
+    input.placeholder = '输入追问指令（回车沿当前会话 Resume 继续执行）...';
+    input.disabled = state.composerBusy;
+    sendBtn.textContent = state.composerBusy ? '...' : '发送';
+    sendBtn.disabled = state.composerBusy;
+  } else {
+    tag.textContent = '只读';
+    tag.className = 'composer-mode-tag';
+    input.placeholder = '当前任务尚无 session_id，等待就绪后可追问或纠偏...';
+    input.disabled = true;
+    sendBtn.textContent = '发送';
+    sendBtn.disabled = true;
+  }
+
+  if (forkBtn) {
+    forkBtn.classList.toggle('hidden', !canResume);
+    forkBtn.disabled = state.composerBusy;
+  }
+  if (reviewBtn) {
+    reviewBtn.classList.toggle('hidden', !ctx.cwd);
+    reviewBtn.disabled = state.composerBusy;
+  }
+}
+
+function formatFooterTokensHtml(u, ctxUsage) {
+  if (!u && !ctxUsage) return '';
+  const parts = [];
+  if (u) {
+    const inp = Number(u.input_tokens || 0);
+    const cached = Number(u.cached_input_tokens || 0);
+    const out = Number(u.output_tokens || 0);
+    const reasoning = Number(u.reasoning_output_tokens || 0);
+    const cachePct = inp > 0 ? Math.round((cached / inp) * 100) : 0;
+    const reasStr = reasoning > 0 ? ` (${formatTok(reasoning)}t)` : '';
+    parts.push(`${formatTok(inp)}/${cachePct}% · ${formatTok(out)} out${reasStr}`);
+  }
+  let meterHtml = '';
+  if (ctxUsage && Number(ctxUsage.percent) >= 0) {
+    const pct = Math.min(100, Math.max(0, Math.round(Number(ctxUsage.percent))));
+    const cls = pct >= 85 ? 'danger' : pct >= 65 ? 'warn' : '';
+    meterHtml = `<span class="ctx-meter" title="上下文窗口已用 ${pct}%"><span class="ctx-meter-bar"><span class="ctx-meter-fill ${cls}" style="width:${pct}%"></span></span><span>${pct}%</span></span>`;
+  }
+  return `${parts.length ? ` · ${escapeHtml(parts.join(' · '))}` : ''}${meterHtml}`;
+}
+
 function renderViewport() {
   const vp = document.getElementById('viewport');
   const emptyEl = document.getElementById('viewport-empty');
@@ -1055,6 +1383,7 @@ function renderViewport() {
     copyOutputBtn?.classList.add('hidden');
     sendGeminiBtn?.classList.add('hidden');
     attachCtxBtn?.classList.add('hidden');
+    renderComposerBar();
     return;
   }
 
@@ -1065,12 +1394,34 @@ function renderViewport() {
   let activeStatus = 'completed';
   let activeSessionId = null;
   let activeOutputText = '';
-  let footerText = '';
+  let footerHtml = '';
 
-  if (sel.kind === 'workbook' || sel.kind === 'group') {
+  if (sel.kind === 'native_thread') {
+    const th = state.selectedNativeThread;
+    if (!th || th.thread_id !== sel.id) {
+      innerEl.innerHTML = '<div style="color:var(--ink-muted);padding:20px 0;">正在读取本机 Codex 会话历史...</div>';
+      renderComposerBar();
+      return;
+    }
+    activeStatus = 'completed';
+    activeSessionId = th.thread_id;
+    const baseCwd = th.cwd || '';
+    const hdr = `
+      <div class="cli-header-box">
+        <div class="cli-header-line1"><span>&gt;_ 本机 Codex 会话</span><span>${escapeHtml(th.model || 'Codex CLI')}</span></div>
+        <div class="cli-header-line2">${escapeHtml([th.thread_id, baseCwd].filter(Boolean).join(' · '))}</div>
+      </div>`;
+    const items = Array.isArray(th.transcript_items) ? th.transcript_items : [];
+    const blocks = items.map((it, idx) => renderCliItem(it, th.thread_id, idx, baseCwd)).filter(Boolean).join('');
+    innerEl.innerHTML = `${hdr}<div class="cli-stream">${blocks || '<div style="color:var(--ink-muted);font-size:12.5px;">（该会话暂无可展示内容）</div>'}</div>`;
+    const lastAgent = [...items].reverse().find((it) => it.kind === 'agent_message');
+    activeOutputText = lastAgent?.text || '';
+    footerHtml = escapeHtml(`本机会话 · ${items.length} 条记录（可在下方输入框直接 Resume 接管或 Fork）`);
+  } else if (sel.kind === 'workbook' || sel.kind === 'group') {
     const wbView = buildActiveWorkbookView();
     if (!wbView) {
       innerEl.innerHTML = '<div style="color:var(--ink-muted);padding:20px 0;">正在加载协作 Workbook...</div>';
+      renderComposerBar();
       return;
     }
 
@@ -1107,25 +1458,28 @@ function renderViewport() {
     let inTok = 0;
     let cachedTok = 0;
     let outTok = 0;
+    let reasTok = 0;
     for (const c of wbView.cells) {
       const u = c.usage || c.job_detail?.usage;
       if (u) {
         inTok += Number(u.input_tokens || 0);
         cachedTok += Number(u.cached_input_tokens || 0);
         outTok += Number(u.output_tokens || 0);
+        reasTok += Number(u.reasoning_output_tokens || 0);
       }
     }
-    const cachePct = inTok > 0 ? Math.round((cachedTok / inTok) * 100) : 0;
-    const tokStr = inTok > 0 ? ` · ${formatTok(inTok)} in (${cachePct}% cached) · ${formatTok(outTok)} out` : '';
-    footerText =
+    const aggUsage = inTok > 0 ? { input_tokens: inTok, cached_input_tokens: cachedTok, output_tokens: outTok, reasoning_output_tokens: reasTok } : null;
+    const prefix =
       wbView.status === 'running'
-        ? `Workbook Running · ${wbView.elapsed_sec ?? 0}s${tokStr}`
-        : `✓ ${wbView.summary || `${wbView.cells.length} 步完成`} · ${wbView.elapsed_sec ?? 0}s${tokStr}`;
+        ? `Workbook Running · ${wbView.elapsed_sec ?? 0}s`
+        : `✓ ${wbView.summary || `${wbView.cells.length} 步完成`} · ${wbView.elapsed_sec ?? 0}s`;
+    footerHtml = `${escapeHtml(prefix)}${formatFooterTokensHtml(aggUsage, null)}`;
   } else {
     // Pure single-session Codex CLI view
     const d = state.selectedJobDetail;
     if (!d || d.job_id !== sel.id) {
       innerEl.innerHTML = '<div style="color:var(--ink-muted);padding:20px 0;">正在加载 Codex 输出...</div>';
+      renderComposerBar();
       return;
     }
     activeStatus = d.status;
@@ -1137,7 +1491,9 @@ function renderViewport() {
       innerEl.innerHTML = `<pre class="raw-pre">${escapeHtml(raw)}</pre>`;
     } else {
       const codexVer = state.overview?.codex?.version || '';
-      const modelLine = [d.model || 'default', d.reasoning_effort || '', d.target_cwd || '']
+      const engTag = d.engine === 'app-server' ? 'app-server' : 'exec';
+      const tierTag = d.service_tier === 'fast' ? 'fast ⚡' : '';
+      const modelLine = [d.model || 'default', d.reasoning_effort || '', tierTag, engTag, d.target_cwd || '']
         .filter(Boolean)
         .join(' · ');
       const headerBox = `
@@ -1149,22 +1505,23 @@ function renderViewport() {
       activeOutputText = d.last_message || '';
     }
 
-    const u = d.usage;
-    const cachePct = u && u.input_tokens > 0 ? Math.round(((u.cached_input_tokens ?? 0) / u.input_tokens) * 100) : 0;
-    const tokStr = u ? ` · ${formatTok(u.input_tokens)} in (${cachePct}% cached) · ${formatTok(u.output_tokens)} out` : '';
-    footerText =
+    const prefix =
       d.status === 'running'
-        ? `Running · ${d.elapsed_sec ?? 0}s${tokStr}`
+        ? `Running · ${d.elapsed_sec ?? 0}s`
         : d.status === 'completed'
-          ? `✓ Worked for ${d.elapsed_sec ?? 0}s${tokStr}`
-          : `${d.status} · ${d.elapsed_sec ?? 0}s${tokStr}`;
+          ? `✓ Worked for ${d.elapsed_sec ?? 0}s`
+          : `${d.status} · ${d.elapsed_sec ?? 0}s`;
+    footerHtml = `${escapeHtml(prefix)}${formatFooterTokensHtml(d.usage, d.context_usage)}`;
   }
 
-  if (footerStatusEl) footerStatusEl.textContent = footerText;
+  if (footerStatusEl) footerStatusEl.innerHTML = footerHtml;
   if (copySessionBtn) copySessionBtn.classList.toggle('hidden', !activeSessionId);
   if (copyOutputBtn) copyOutputBtn.classList.toggle('hidden', !activeOutputText);
   if (sendGeminiBtn) sendGeminiBtn.classList.toggle('hidden', !(state.canMessage && sel));
   if (attachCtxBtn) attachCtxBtn.classList.toggle('hidden', !(state.canUpdateContext && sel));
+
+  renderComposerBar();
+  hydrateLocalImages();
 
   if (vp) {
     if (state.pendingScrollToBottom) {
@@ -1184,6 +1541,17 @@ async function fetchOverview() {
 async function fetchSelectedContent() {
   const sel = state.selectedEntry;
   if (!sel) return;
+
+  if (sel.kind === 'native_thread') {
+    if (state.selectedNativeThread?.thread_id === sel.id) return;
+    const th = await callAppTool('codex_app_read_native_thread', { thread_id: sel.id });
+    if (th) {
+      state.selectedNativeThread = th;
+      renderTopBar();
+      renderViewport();
+    }
+    return;
+  }
 
   if (sel.kind === 'workbook') {
     const wb = await callAppTool('codex_app_workbook_detail', { workbook_id: sel.id });
@@ -1300,7 +1668,8 @@ function scheduleNextRefresh() {
     state.refreshTimer = null;
   }
   if (document.hidden) return;
-  const delayMs = hasActiveWork() ? 1500 : 8000;
+  const activeEng = state.overview?.engine?.active;
+  const delayMs = hasActiveWork() ? (activeEng === 'app-server' ? 600 : 1200) : 8000;
   state.refreshTimer = setTimeout(async () => {
     state.refreshTimer = null;
     await refreshAll();
@@ -1326,17 +1695,24 @@ function setPopover(which) {
   const backdrop = document.getElementById('popover-backdrop');
   const sessionPop = document.getElementById('session-popover');
   const modelPop = document.getElementById('model-popover');
+  const diagPop = document.getElementById('diag-popover');
   const sessionBtn = document.getElementById('session-picker-btn');
   const modelBtn = document.getElementById('model-picker-btn');
+  const diagBtn = document.getElementById('diag-picker-btn');
 
   backdrop?.classList.toggle('hidden', !state.openPopover);
   sessionPop?.classList.toggle('hidden', state.openPopover !== 'sessions');
   modelPop?.classList.toggle('hidden', state.openPopover !== 'models');
+  diagPop?.classList.toggle('hidden', state.openPopover !== 'diag');
   sessionBtn?.setAttribute('aria-expanded', String(state.openPopover === 'sessions'));
   modelBtn?.setAttribute('aria-expanded', String(state.openPopover === 'models'));
+  diagBtn?.setAttribute('aria-expanded', String(state.openPopover === 'diag'));
 
   if (state.openPopover === 'sessions') {
     setTimeout(() => document.getElementById('session-search')?.focus(), 20);
+  }
+  if (state.openPopover === 'diag') {
+    renderDiagPopover();
   }
 }
 
@@ -1346,8 +1722,10 @@ function closePopovers() {
   document.getElementById('popover-backdrop')?.classList.add('hidden');
   document.getElementById('session-popover')?.classList.add('hidden');
   document.getElementById('model-popover')?.classList.add('hidden');
+  document.getElementById('diag-popover')?.classList.add('hidden');
   document.getElementById('session-picker-btn')?.setAttribute('aria-expanded', 'false');
   document.getElementById('model-picker-btn')?.setAttribute('aria-expanded', 'false');
+  document.getElementById('diag-picker-btn')?.setAttribute('aria-expanded', 'false');
 }
 
 async function saveRouting(payload) {
@@ -1365,15 +1743,176 @@ async function saveRouting(payload) {
 function bindEvents() {
   document.getElementById('session-picker-btn')?.addEventListener('click', () => setPopover('sessions'));
   document.getElementById('model-picker-btn')?.addEventListener('click', () => setPopover('models'));
+  document.getElementById('diag-picker-btn')?.addEventListener('click', () => setPopover('diag'));
   document.getElementById('popover-backdrop')?.addEventListener('click', closePopovers);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closePopovers();
+    if (e.key === 'Escape') {
+      closePopovers();
+      document.getElementById('img-lightbox')?.classList.add('hidden');
+    }
+  });
+
+  document.getElementById('img-lightbox')?.addEventListener('click', () => {
+    document.getElementById('img-lightbox')?.classList.add('hidden');
+  });
+
+  document.getElementById('collapse-cmds-btn')?.addEventListener('click', () => {
+    state.compactMode = !state.compactMode;
+    renderTopBar();
+    renderViewport();
   });
 
   document.getElementById('raw-toggle-btn')?.addEventListener('click', () => {
     state.viewMode = state.viewMode === 'raw' ? 'cli' : 'raw';
     renderTopBar();
     renderViewport();
+  });
+
+  document.getElementById('session-tabs')?.addEventListener('click', async (e) => {
+    const tab = e.target.closest('[data-session-tab]');
+    if (!tab) return;
+    const nextTab = tab.getAttribute('data-session-tab');
+    if (!nextTab || nextTab === state.sessionTab) return;
+    state.sessionTab = nextTab;
+    for (const btn of document.querySelectorAll('#session-tabs [data-session-tab]')) {
+      btn.classList.toggle('active', btn.getAttribute('data-session-tab') === nextTab);
+    }
+    renderSessionList();
+    if (nextTab === 'native' && !state.nativeThreadsLoaded) {
+      try {
+        const res = await callAppTool('codex_app_native_threads', { limit: 30 });
+        state.nativeThreads = Array.isArray(res?.threads) ? res.threads : [];
+      } catch {
+        state.nativeThreads = [];
+      }
+      state.nativeThreadsLoaded = true;
+      renderSessionList();
+    }
+  });
+
+  document.getElementById('run-doctor-btn')?.addEventListener('click', async () => {
+    if (state.doctorLoading) return;
+    state.doctorLoading = true;
+    renderDiagPopover();
+    try {
+      const res = await callAppTool('codex_app_diagnostics', { run_doctor: true });
+      state.doctorOutput = res?.doctor?.output || '未返回输出';
+    } catch (err) {
+      state.doctorOutput = `体检失败: ${err.message}`;
+    } finally {
+      state.doctorLoading = false;
+      renderDiagPopover();
+    }
+  });
+
+  document.getElementById('composer-bar')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('composer-input');
+    const text = input?.value?.trim() || '';
+    if (!text || state.composerBusy) return;
+    const ctx = resolveActiveJobContext();
+    if (!ctx) return;
+
+    state.composerBusy = true;
+    renderComposerBar();
+    try {
+      if (ctx.status === 'running') {
+        const res = await callAppTool('codex_app_steer_job', {
+          ...(ctx.jobId ? { job_id: ctx.jobId } : {}),
+          ...(ctx.sessionId ? { session_id: ctx.sessionId } : {}),
+          message: text,
+        });
+        if (res?.ok) {
+          if (input) input.value = '';
+          showToast('已注入中途纠偏指示');
+        } else {
+          showToast(res?.error || '纠偏失败');
+        }
+      } else if (ctx.sessionId) {
+        const res = await callAppTool('codex_app_resume_job', {
+          session_id: ctx.sessionId,
+          prompt: text,
+          cwd: ctx.cwd || undefined,
+          group: ctx.group || undefined,
+          task_name: `${ctx.taskName} (追问)`,
+        });
+        if (input) input.value = '';
+        if (res?.job_id) {
+          selectEntry('job', res.job_id, { scroll: true });
+        }
+        showToast('已沿当前会话发起追问');
+      }
+      await refreshAll();
+      scheduleNextRefresh();
+    } catch (err) {
+      showToast(`发送失败: ${err.message}`);
+    } finally {
+      state.composerBusy = false;
+      renderComposerBar();
+    }
+  });
+
+  document.getElementById('composer-fork-btn')?.addEventListener('click', async () => {
+    const input = document.getElementById('composer-input');
+    const text = input?.value?.trim() || '';
+    const ctx = resolveActiveJobContext();
+    if (!ctx?.sessionId || state.composerBusy) return;
+    if (!text) {
+      input?.focus();
+      showToast('请先在输入框填写分支探索指令，再点 Fork');
+      return;
+    }
+    state.composerBusy = true;
+    renderComposerBar();
+    try {
+      const res = await callAppTool('codex_app_fork_job', {
+        session_id: ctx.sessionId,
+        prompt: text,
+        cwd: ctx.cwd || undefined,
+        group: ctx.group || undefined,
+        task_name: `${ctx.taskName} (Fork)`,
+      });
+      if (input) input.value = '';
+      if (res?.job_id) {
+        selectEntry('job', res.job_id, { scroll: true });
+      }
+      showToast('已从当前会话 Fork 新分支');
+      await refreshAll();
+      scheduleNextRefresh();
+    } catch (err) {
+      showToast(`Fork 失败: ${err.message}`);
+    } finally {
+      state.composerBusy = false;
+      renderComposerBar();
+    }
+  });
+
+  document.getElementById('composer-review-btn')?.addEventListener('click', async () => {
+    const input = document.getElementById('composer-input');
+    const text = input?.value?.trim() || '';
+    const ctx = resolveActiveJobContext();
+    if (!ctx?.cwd || state.composerBusy) return;
+    state.composerBusy = true;
+    renderComposerBar();
+    try {
+      const res = await callAppTool('codex_app_review_cwd', {
+        cwd: ctx.cwd,
+        ...(text ? { prompt: text } : {}),
+        group: '代码审查',
+      });
+      if (input && text) input.value = '';
+      if (res?.job_id) {
+        selectEntry('job', res.job_id, { scroll: true });
+      }
+      showToast('已发起只读代码审查');
+      await refreshAll();
+      scheduleNextRefresh();
+    } catch (err) {
+      showToast(`发起审查失败: ${err.message}`);
+    } finally {
+      state.composerBusy = false;
+      renderComposerBar();
+    }
   });
 
   document.getElementById('stop-job-btn')?.addEventListener('click', async () => {
@@ -1418,11 +1957,15 @@ function bindEvents() {
   document.getElementById('default-effort-select')?.addEventListener('change', () => {
     state.routingDirty = true;
   });
+  document.getElementById('default-tier-select')?.addEventListener('change', () => {
+    state.routingDirty = true;
+  });
 
   document.getElementById('save-routing-btn')?.addEventListener('click', () => {
     saveRouting({
       defaultModel: document.getElementById('default-model-select')?.value || null,
       defaultReasoningEffort: document.getElementById('default-effort-select')?.value || null,
+      defaultServiceTier: document.getElementById('default-tier-select')?.value || null,
     });
   });
 
@@ -1447,6 +1990,84 @@ function bindEvents() {
     if (e.target.closest('#toggle-prompt-btn')) {
       state.promptExpanded = !state.promptExpanded;
       renderViewport();
+      return;
+    }
+
+    const copyCodeBtn = e.target.closest('.code-copy-btn[data-copy-code]');
+    if (copyCodeBtn) {
+      const code = copyCodeBtn.getAttribute('data-copy-code') || '';
+      if (await copyText(code)) {
+        const orig = copyCodeBtn.textContent;
+        copyCodeBtn.textContent = '已复制 ✓';
+        setTimeout(() => {
+          copyCodeBtn.textContent = orig || '复制';
+        }, 1200);
+      }
+      return;
+    }
+
+    const imgEl = e.target.closest('img.md-img');
+    if (imgEl && imgEl.getAttribute('src')) {
+      const lb = document.getElementById('img-lightbox');
+      const lbImg = document.getElementById('img-lightbox-src');
+      if (lb && lbImg) {
+        lbImg.setAttribute('src', imgEl.getAttribute('src'));
+        lb.classList.remove('hidden');
+      }
+      return;
+    }
+
+    const diffToggle = e.target.closest('[data-toggle-diff]');
+    if (diffToggle) {
+      const jobId = diffToggle.getAttribute('data-toggle-diff');
+      if (jobId) {
+        if (state.expandedDiffs.has(jobId)) {
+          state.expandedDiffs.delete(jobId);
+          renderViewport();
+        } else {
+          state.expandedDiffs.add(jobId);
+          state.jobDiffCache.set(jobId, { loading: true });
+          renderViewport();
+          callAppTool('codex_app_job_diff', { job_id: jobId })
+            .then((res) => {
+              state.jobDiffCache.set(jobId, { diff: res?.diff || '', source: res?.source || 'git' });
+            })
+            .catch((err) => {
+              state.jobDiffCache.set(jobId, { error: err?.message || '读取 Diff 失败' });
+            })
+            .finally(() => renderViewport());
+        }
+      }
+      return;
+    }
+
+    const liveApBtn = e.target.closest('[data-live-approval]');
+    if (liveApBtn) {
+      const decision = liveApBtn.getAttribute('data-live-approval');
+      const jobId = liveApBtn.getAttribute('data-approval-job');
+      const requestId = liveApBtn.getAttribute('data-approval-id');
+      let answers = null;
+      if (decision === 'answer') {
+        answers = {};
+        const box = liveApBtn.closest('.approval-banner');
+        for (const inp of box?.querySelectorAll('[data-ap-answer-id]') || []) {
+          const qid = inp.getAttribute('data-ap-answer-id');
+          if (qid) answers[qid] = { answers: [inp.value || ''] };
+        }
+      }
+      try {
+        await callAppTool('codex_app_respond_approval', {
+          job_id: jobId,
+          request_id: requestId,
+          decision,
+          ...(answers ? { answers } : {}),
+        });
+        showToast(decision === 'decline' ? '已拒绝该请求' : '已响应审批请求');
+        await refreshAll();
+        scheduleNextRefresh();
+      } catch (err) {
+        showToast(`审批响应失败: ${err.message}`);
+      }
       return;
     }
 
@@ -1516,7 +2137,7 @@ function bindEvents() {
       return;
     }
 
-    const fileBtn = e.target.closest('.file-link[data-file-uri]');
+    const fileBtn = e.target.closest('[data-file-uri]');
     if (fileBtn) {
       const uri = fileBtn.getAttribute('data-file-uri');
       if (uri) {
@@ -1619,6 +2240,7 @@ function applyTheme(ctx) {
   const theme = ctx?.theme === 'light' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', theme);
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 }
 
 app.ontoolinput = () => {};

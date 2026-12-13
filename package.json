@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-mcp",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "description": "Node.js Stdio MCP Server & native Antigravity MCP App turning Gemini into a Chief Orchestrator over the local OpenAI Codex CLI — with Side-Pane CLI console, GPT model routing, concurrent multi-agent fan-out, and blind quality benchmarks.",
   "type": "module",
   "main": "src/server.mjs",
@@ -29,6 +29,10 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.4",
-    "esbuild": "^0.28.2"
+    "dompurify": "^3.5.1",
+    "esbuild": "^0.28.2",
+    "highlight.js": "^11.12.0",
+    "katex": "^0.19.1",
+    "marked": "^18.4.1"
   }
 }

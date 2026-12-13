@@ -95,11 +95,11 @@ async function main() {
     const initRes = await client.request('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'mcp-app-test', version: '3.0.0' },
+      clientInfo: { name: 'mcp-app-test', version: '4.0.0' },
     });
     assert.ok(initRes.capabilities?.tools, 'missing tools capability');
     assert.ok(initRes.capabilities?.resources, 'missing resources capability');
-    assert.equal(initRes.serverInfo?.version, '3.0.0');
+    assert.equal(initRes.serverInfo?.version, '4.0.0');
     client.notify('notifications/initialized', {});
     console.log('   PASS initialize:', JSON.stringify(initRes.capabilities));
 
@@ -111,10 +111,13 @@ async function main() {
     assert.ok(dashTool, 'missing codex_dashboard tool');
     assert.equal(dashTool._meta?.ui?.resourceUri, 'ui://codex-executor/console.html');
     const eps = dashTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
-    assert.ok(eps.some((e) => e.type === 'aux_pane' && e.title === 'Codex 终端监控'));
+    assert.ok(
+      eps.some((e) => e.type === 'aux_pane' && e.title === 'Codex 终端监控' && e.hideFloatingComposer === true),
+      'aux_pane entrypoint missing hideFloatingComposer: true'
+    );
     assert.ok(eps.some((e) => e.type === 'global' && e.title === 'Codex 终端监控'));
 
-    for (const appToolName of [
+    const expectedAppTools = [
       'codex_app_overview',
       'codex_app_job_detail',
       'codex_app_update_routing',
@@ -122,17 +125,28 @@ async function main() {
       'codex_app_workbook_detail',
       'codex_app_cancel_workbook',
       'codex_app_workbook_decision',
-    ]) {
+      'codex_app_steer_job',
+      'codex_app_resume_job',
+      'codex_app_fork_job',
+      'codex_app_review_cwd',
+      'codex_app_job_diff',
+      'codex_app_read_image',
+      'codex_app_diagnostics',
+      'codex_app_respond_approval',
+      'codex_app_native_threads',
+      'codex_app_read_native_thread',
+    ];
+    for (const appToolName of expectedAppTools) {
       const t = toolsByName.get(appToolName);
       assert.ok(t, `missing app-only tool ${appToolName}`);
       assert.deepEqual(t._meta?.ui?.visibility, ['app']);
     }
     for (const modelToolName of ['codex_workbook', 'codex_fork', 'codex_steer', 'codex_logs', 'codex_review']) {
-      assert.ok(toolsByName.has(modelToolName), `missing v3 model tool ${modelToolName}`);
+      assert.ok(toolsByName.has(modelToolName), `missing model tool ${modelToolName}`);
     }
-    console.log('   PASS tools/list metadata, v3 model tools & 7 app-only tools');
+    console.log(`   PASS tools/list metadata, v4 model tools & ${expectedAppTools.length} app-only tools`);
 
-    console.log('3. Checking resources/list & resources/read...');
+    console.log('3. Checking resources/list & resources/read (offline KaTeX + GFM)...');
     const resList = await client.request('resources/list', {});
     const uiRes = (resList.resources || []).find(
       (r) => r.uri === 'ui://codex-executor/console.html'
@@ -149,10 +163,13 @@ async function main() {
       content?.text &&
         content.text.includes('Codex 终端监控') &&
         content.text.includes('codex_app_overview') &&
-        content.text.includes('codex_app_workbook_detail'),
-      'resources/read HTML missing bundled Workbook console UI'
+        content.text.includes('codex_app_workbook_detail') &&
+        content.text.includes('katex-inline-css') &&
+        content.text.includes('data:font/woff2;base64,') &&
+        !/url\(\s*['"]?fonts\//i.test(content.text),
+      'resources/read HTML missing offline KaTeX/GFM console bundle'
     );
-    console.log('   PASS resources/read length:', content.text.length, 'chars');
+    console.log('   PASS resources/read length:', content.text.length, 'chars (offline KaTeX WOFF2 verified)');
 
     console.log('4. Running quick codex_run and checking terminal_lines via codex_app_job_detail...');
     const runRaw = await client.request('tools/call', {
@@ -162,7 +179,7 @@ async function main() {
         task_name: '01-CLI终端流校验',
         cwd: PROJECT_ROOT,
         sandbox: 'read-only',
-        model: 'gpt-6.2-sol',
+        ...(process.env.CODEX_TEST_MODEL ? { model: process.env.CODEX_TEST_MODEL } : {}),
         reasoning_effort: 'low',
         verify_cmd: 'node -e "console.log(\'VERIFY_GATE_OK\')"',
         wait_seconds: 90,
@@ -203,7 +220,7 @@ async function main() {
       `   PASS terminal_lines (${detail.terminal_lines.length} lines) & transcript_items (${detail.transcript_items.length} items)`
     );
 
-    console.log('5. Checking codex_dashboard & codex_workbook structuredContent...');
+    console.log('5. Checking codex_dashboard, diagnostics, diff, native threads & codex_workbook...');
     const dashRaw = await client.request('tools/call', {
       name: 'codex_dashboard',
       arguments: {},
@@ -212,6 +229,28 @@ async function main() {
     assert.ok(Array.isArray(dashRaw.structuredContent?.groups), 'missing structuredContent.groups');
     assert.ok(Array.isArray(dashRaw.structuredContent?.workbooks), 'missing structuredContent.workbooks');
     assert.ok(Array.isArray(dashRaw.structuredContent?.modelsCatalog?.models), 'missing structuredContent.modelsCatalog');
+    assert.ok(dashRaw.structuredContent?.engine?.active, 'missing engine status in codex_dashboard');
+
+    const diagRaw = await client.request('tools/call', {
+      name: 'codex_app_diagnostics',
+      arguments: { probe_engine: true },
+    });
+    assert.equal(diagRaw.isError, false);
+    assert.ok(diagRaw.structuredContent?.engine?.active, 'missing engine status in diagnostics');
+
+    const diffRaw = await client.request('tools/call', {
+      name: 'codex_app_job_diff',
+      arguments: { job_id: runRes.job_id },
+    });
+    assert.equal(diffRaw.isError, false);
+    assert.equal(diffRaw.structuredContent?.job_id, runRes.job_id);
+
+    const nativeRaw = await client.request('tools/call', {
+      name: 'codex_app_native_threads',
+      arguments: { limit: 3 },
+    });
+    assert.equal(nativeRaw.isError, false);
+    assert.ok(Array.isArray(nativeRaw.structuredContent?.threads), 'missing threads array');
 
     const wbListRaw = await client.request('tools/call', {
       name: 'codex_workbook',
@@ -220,7 +259,9 @@ async function main() {
     assert.equal(wbListRaw.isError, false);
     const wbList = JSON.parse(wbListRaw.content[0].text);
     assert.ok(Array.isArray(wbList.workbooks), 'missing workbooks array in codex_workbook status');
-    console.log('   PASS codex_dashboard & codex_workbook status');
+    console.log(
+      `   PASS v4 dashboard/diagnostics/diff/native_threads (engine=${diagRaw.structuredContent.engine.active}, native_threads=${nativeRaw.structuredContent.threads.length})`
+    );
 
     console.log('ALL MCP APP TESTS PASSED');
   } finally {

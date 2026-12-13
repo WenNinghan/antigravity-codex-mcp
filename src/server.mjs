@@ -2,15 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { getCodexInfo } from './codex-locator.mjs';
+import { getCodexInfo, runCodexDoctor } from './codex-locator.mjs';
 import {
   cancelJob,
+  getEngineStatus,
   getGroupStatus,
+  getJobDiff,
   getJobLogs,
   getJobStatus,
   getLiveJobDetail,
   getOverviewData,
   listJobsSummary,
+  listNativeCodexThreads,
+  probeEngine,
+  readLocalImageForApp,
+  readNativeCodexThread,
+  respondToJobApproval,
   shutdownAllJobs,
   startExec,
   startFork,
@@ -19,7 +26,11 @@ import {
   steerJob,
 } from './job-manager.mjs';
 import { getAnchorDir } from './ledger.mjs';
-import { getModelsCatalog, updateRoutingSettings } from './models-catalog.mjs';
+import {
+  getCodexEcosystemSummary,
+  getModelsCatalog,
+  updateRoutingSettings,
+} from './models-catalog.mjs';
 import { listBuiltinSchemaNames } from './schemas.mjs';
 import {
   approveWorkbook,
@@ -34,11 +45,30 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_HTML_PATH = path.resolve(__dirname, '..', 'dist', 'console.html');
 const APP_URI = 'ui://codex-executor/console.html';
 const APP_MIME = 'text/html;profile=mcp-app';
-const SERVER_VERSION = '3.0.0';
+const SERVER_VERSION = '4.0.0';
 
 const SUPPORTED_PROTOCOLS = new Set(['2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL = '2024-11-05';
-const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+const SERVICE_TIERS = ['default', 'fast', 'ultrafast'];
+
+const COMMON_CLI_EXTRA_PROPS = {
+  service_tier: {
+    type: 'string',
+    enum: SERVICE_TIERS,
+    description: 'Optional Codex service tier ("default" or "fast").',
+  },
+  enable_features: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Optional Codex feature flags to enable via `--enable <feature>` (e.g., ["fast_mode"]).',
+  },
+  disable_features: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Optional Codex feature flags to disable via `--disable <feature>`.',
+  },
+};
 
 const APP_ONLY_META = {
   ui: {
@@ -145,12 +175,17 @@ const TOOLS = [
         },
         model: {
           type: 'string',
-          description: 'Optional GPT model slug override (e.g., "gpt-6.2-astra", "gpt-6.2-sol").',
+          description: 'Optional GPT model slug override (e.g., "gpt-6.3-astra").',
         },
         reasoning_effort: {
           type: 'string',
           enum: REASONING_EFFORTS,
           description: 'Optional reasoning effort override.',
+        },
+        ...COMMON_CLI_EXTRA_PROPS,
+        profile: {
+          type: 'string',
+          description: 'Optional Codex profile name (`-p / --profile`).',
         },
         add_dirs: {
           type: 'array',
@@ -259,6 +294,7 @@ const TOOLS = [
           enum: REASONING_EFFORTS,
           description: 'Optional reasoning effort override.',
         },
+        ...COMMON_CLI_EXTRA_PROPS,
         worktree: {
           type: 'boolean',
           default: false,
@@ -344,6 +380,7 @@ const TOOLS = [
           enum: REASONING_EFFORTS,
           description: 'Optional reasoning effort override.',
         },
+        ...COMMON_CLI_EXTRA_PROPS,
         images: {
           type: 'array',
           items: { type: 'string' },
@@ -430,13 +467,14 @@ const TOOLS = [
         },
         model: {
           type: 'string',
-          description: 'Optional GPT model slug override (e.g., "gpt-6.2-sol" for cross-model review).',
+          description: 'Optional GPT model slug override (e.g., "gpt-6.3-astra" for independent review).',
         },
         reasoning_effort: {
           type: 'string',
           enum: REASONING_EFFORTS,
           description: 'Optional reasoning effort override.',
         },
+        ...COMMON_CLI_EXTRA_PROPS,
         output_schema: OUTPUT_SCHEMA_PROP,
         uncommitted: {
           type: 'boolean',
@@ -638,6 +676,11 @@ const TOOLS = [
           enum: [...REASONING_EFFORTS, ''],
           description: 'Persist a new default reasoning effort in routing.json (or "" to clear).',
         },
+        set_default_service_tier: {
+          type: 'string',
+          enum: [...SERVICE_TIERS, ''],
+          description: 'Persist a new default service tier ("default" | "fast", or "" to clear).',
+        },
         reset_defaults: {
           type: 'boolean',
           default: false,
@@ -782,7 +825,7 @@ const TOOLS = [
       },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: 'Codex 终端监控' },
+          { type: 'aux_pane', title: 'Codex 终端监控', hideFloatingComposer: true },
           { type: 'global', title: 'Codex 终端监控' },
         ],
       },
@@ -791,7 +834,7 @@ const TOOLS = [
   {
     name: 'codex_info',
     description:
-      'Inspect the resolved local Codex CLI executable path, version, anchor directory, concurrency limit, built-in output schemas, effective GPT defaults, and tracked jobs.',
+      'Inspect the resolved local Codex CLI executable path, version, anchor directory, concurrency limit, built-in output schemas, effective GPT defaults, installed Codex plugins/MCP servers, optional `codex doctor` health check, and tracked jobs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -799,6 +842,11 @@ const TOOLS = [
           type: 'boolean',
           default: false,
           description: 'Force re-discovery of the local codex.exe binary.',
+        },
+        run_doctor: {
+          type: 'boolean',
+          default: false,
+          description: 'Run `codex doctor` and attach local auth/config/runtime health output.',
         },
       },
     },
@@ -833,6 +881,7 @@ const TOOLS = [
       properties: {
         defaultModel: { type: ['string', 'null'] },
         defaultReasoningEffort: { type: ['string', 'null'] },
+        defaultServiceTier: { type: ['string', 'null'] },
         reset: { type: 'boolean' },
       },
     },
@@ -888,6 +937,143 @@ const TOOLS = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'codex_app_steer_job',
+    description: 'Internal MCP App mid-flight steering message injector for an active Codex job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string' },
+        session_id: { type: 'string' },
+        message: { type: 'string' },
+      },
+      required: ['message'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_resume_job',
+    description: 'Internal MCP App follow-up prompt launcher (`codex_resume` with wait_seconds=0).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string' },
+        prompt: { type: 'string' },
+        cwd: { type: 'string' },
+        group: { type: 'string' },
+        task_name: { type: 'string' },
+      },
+      required: ['session_id', 'prompt'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_fork_job',
+    description: 'Internal MCP App session fork launcher (`codex_fork` with wait_seconds=0).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string' },
+        prompt: { type: 'string' },
+        cwd: { type: 'string' },
+        group: { type: 'string' },
+        task_name: { type: 'string' },
+      },
+      required: ['session_id', 'prompt'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_review_cwd',
+    description: 'Internal MCP App one-click uncommitted code review launcher (`codex_review` with wait_seconds=0).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string' },
+        prompt: { type: 'string' },
+        group: { type: 'string' },
+      },
+      required: ['cwd'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_job_diff',
+    description: 'Internal MCP App on-demand unified diff reader for a job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string' },
+      },
+      required: ['job_id'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_read_image',
+    description: 'Internal MCP App safe workspace/Codex image preview reader (base64 data URI, max 2 MiB).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        job_id: { type: 'string' },
+      },
+      required: ['path'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_diagnostics',
+    description: 'Internal MCP App local Codex CLI diagnostics, engine status, ecosystem plugins/MCPs, and optional `codex doctor`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_doctor: { type: 'boolean' },
+        probe_engine: { type: 'boolean' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_respond_approval',
+    description: 'Internal MCP App interactive approval / user-input responder for `on-request` app-server turns.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string' },
+        request_id: { type: 'string' },
+        decision: { type: 'string', enum: ['accept', 'acceptForSession', 'decline', 'answer'] },
+        answers: { type: 'object' },
+      },
+      required: ['request_id'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_native_threads',
+    description: 'Internal MCP App local Codex CLI/Desktop session browser (`thread/list` via app-server).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number' },
+        search_term: { type: 'string' },
+        cwd: { type: 'string' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'codex_app_read_native_thread',
+    description: 'Internal MCP App local Codex thread reader (`thread/read` via app-server).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        thread_id: { type: 'string' },
+      },
+      required: ['thread_id'],
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 function writeMessage(obj) {
@@ -936,12 +1122,14 @@ async function handleToolCall(name, args) {
       const hasMutation =
         args?.reset_defaults === true ||
         args?.set_default_model !== undefined ||
-        args?.set_default_reasoning_effort !== undefined;
+        args?.set_default_reasoning_effort !== undefined ||
+        args?.set_default_service_tier !== undefined;
       if (hasMutation) {
         updateRoutingSettings({
           reset: args?.reset_defaults === true,
           defaultModel: args?.set_default_model,
           defaultReasoningEffort: args?.set_default_reasoning_effort,
+          defaultServiceTier: args?.set_default_service_tier,
         });
       }
       return {
@@ -969,6 +1157,7 @@ async function handleToolCall(name, args) {
       throw new Error(`Unsupported codex_workbook action: ${action}`);
     }
     case 'codex_dashboard': {
+      await probeEngine().catch(() => {});
       const overview = {
         ...getOverviewData(null),
         workbooks: listWorkbooksSummary(),
@@ -977,6 +1166,7 @@ async function handleToolCall(name, args) {
         data: {
           panel: 'Codex 终端监控',
           version: SERVER_VERSION,
+          engine: overview.engine,
           anchor_dir: overview.anchorDir,
           groups_count: overview.groups.length,
           workbooks_count: overview.workbooks.length,
@@ -989,24 +1179,34 @@ async function handleToolCall(name, args) {
       };
     }
     case 'codex_info': {
+      const engine = await probeEngine({ force: Boolean(args?.refresh) }).catch(() => getEngineStatus());
       const catalog = getModelsCatalog({ includeHidden: false });
       const overview = getOverviewData(null);
+      const data = {
+        server_version: SERVER_VERSION,
+        codex: getCodexInfo({ forceRefresh: Boolean(args?.refresh) }),
+        engine,
+        ecosystem: getCodexEcosystemSummary(),
+        anchor_dir: getAnchorDir(),
+        max_concurrency: overview.maxConcurrency,
+        active_running: overview.activeRunning,
+        queued_count: overview.queuedCount,
+        builtin_output_schemas: listBuiltinSchemaNames(),
+        effective_defaults: catalog.effective_defaults,
+        jobs: listJobsSummary(),
+      };
+      if (args?.run_doctor === true) {
+        data.doctor = runCodexDoctor();
+      }
       return {
-        data: {
-          server_version: SERVER_VERSION,
-          codex: getCodexInfo({ forceRefresh: Boolean(args?.refresh) }),
-          anchor_dir: getAnchorDir(),
-          max_concurrency: overview.maxConcurrency,
-          active_running: overview.activeRunning,
-          queued_count: overview.queuedCount,
-          builtin_output_schemas: listBuiltinSchemaNames(),
-          effective_defaults: catalog.effective_defaults,
-          jobs: listJobsSummary(),
-        },
+        data,
         withStructured: false,
       };
     }
     case 'codex_app_overview': {
+      if (!getEngineStatus().probed) {
+        await probeEngine().catch(() => {});
+      }
       const overview = {
         ...getOverviewData(null),
         workbooks: listWorkbooksSummary(),
@@ -1029,6 +1229,7 @@ async function handleToolCall(name, args) {
         reset: args?.reset === true,
         defaultModel: args?.defaultModel,
         defaultReasoningEffort: args?.defaultReasoningEffort,
+        defaultServiceTier: args?.defaultServiceTier,
       });
       const payload = {
         ok: true,
@@ -1068,6 +1269,80 @@ async function handleToolCall(name, args) {
         note: args?.note,
       });
       return { data: snapshot, structured: snapshot, withStructured: true };
+    }
+    case 'codex_app_steer_job': {
+      const res = await steerJob({
+        job_id: args?.job_id,
+        session_id: args?.session_id,
+        message: args?.message,
+      });
+      return { data: res, structured: res, withStructured: true };
+    }
+    case 'codex_app_resume_job': {
+      const snapshot = await startResume({
+        session_id: args?.session_id,
+        prompt: args?.prompt,
+        cwd: args?.cwd,
+        group: args?.group,
+        task_name: args?.task_name,
+        wait_seconds: 0,
+      });
+      return { data: snapshot, structured: snapshot, withStructured: true };
+    }
+    case 'codex_app_fork_job': {
+      const snapshot = await startFork({
+        session_id: args?.session_id,
+        prompt: args?.prompt,
+        cwd: args?.cwd,
+        group: args?.group,
+        task_name: args?.task_name,
+        wait_seconds: 0,
+      });
+      return { data: snapshot, structured: snapshot, withStructured: true };
+    }
+    case 'codex_app_review_cwd': {
+      const snapshot = await startReview({
+        cwd: args?.cwd,
+        prompt: args?.prompt,
+        group: args?.group || '代码审查',
+        uncommitted: true,
+        wait_seconds: 0,
+      });
+      return { data: snapshot, structured: snapshot, withStructured: true };
+    }
+    case 'codex_app_job_diff': {
+      const jobId = typeof args?.job_id === 'string' ? args.job_id.trim() : '';
+      if (!jobId) throw new Error('job_id is required.');
+      const diffData = getJobDiff(jobId);
+      return { data: diffData, structured: diffData, withStructured: true };
+    }
+    case 'codex_app_read_image': {
+      const imgData = readLocalImageForApp(args?.path, args?.job_id || null);
+      return { data: imgData, structured: imgData, withStructured: true };
+    }
+    case 'codex_app_diagnostics': {
+      const engine = await probeEngine({ force: args?.probe_engine === true }).catch(() => getEngineStatus());
+      const diag = {
+        server_version: SERVER_VERSION,
+        codex: getCodexInfo(),
+        engine,
+        ecosystem: getCodexEcosystemSummary(),
+        anchor_dir: getAnchorDir(),
+        doctor: args?.run_doctor === true ? runCodexDoctor() : null,
+      };
+      return { data: diag, structured: diag, withStructured: true };
+    }
+    case 'codex_app_respond_approval': {
+      const res = respondToJobApproval(args || {});
+      return { data: res, structured: res, withStructured: true };
+    }
+    case 'codex_app_native_threads': {
+      const res = await listNativeCodexThreads(args || {});
+      return { data: res, structured: res, withStructured: true };
+    }
+    case 'codex_app_read_native_thread': {
+      const res = await readNativeCodexThread(args || {});
+      return { data: res, structured: res, withStructured: true };
     }
     default:
       throw new Error(`Unknown tool: ${name}`);

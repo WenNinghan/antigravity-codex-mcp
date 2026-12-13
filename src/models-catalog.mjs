@@ -10,16 +10,20 @@ export const ALLOWED_REASONING_EFFORTS = new Set([
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ]);
+
+export const ALLOWED_SERVICE_TIERS = new Set(['default', 'fast', 'ultrafast']);
 
 const DEFAULT_ROUTING = {
   defaultModel: null,
   defaultReasoningEffort: null,
+  defaultServiceTier: null,
   presets: {
-    fast: { model: 'gpt-6.2-sol', reasoning_effort: 'low' },
-    balanced: { model: 'gpt-6.2-astra', reasoning_effort: 'medium' },
-    deep: { model: 'gpt-6.2-astra', reasoning_effort: 'high' },
-    ultra: { model: 'gpt-6.2-astra', reasoning_effort: 'ultra' },
+    fast: { model: 'gpt-6.3-astra', reasoning_effort: 'medium' },
+    balanced: { model: 'gpt-6.3-astra', reasoning_effort: 'medium' },
+    deep: { model: 'gpt-6.3-astra', reasoning_effort: 'xhigh' },
+    ultra: { model: 'gpt-6.3-astra', reasoning_effort: 'xhigh' },
   },
 };
 
@@ -48,6 +52,7 @@ export function getRoutingSettings() {
     return {
       defaultModel: parsed.defaultModel || null,
       defaultReasoningEffort: parsed.defaultReasoningEffort || null,
+      defaultServiceTier: parsed.defaultServiceTier || null,
       presets: {
         ...cloneDefaultRouting().presets,
         ...(parsed.presets && typeof parsed.presets === 'object' ? parsed.presets : {}),
@@ -63,12 +68,14 @@ export function updateRoutingSettings(patch = {}) {
   const next = {
     defaultModel: current.defaultModel,
     defaultReasoningEffort: current.defaultReasoningEffort,
+    defaultServiceTier: current.defaultServiceTier || null,
     presets: { ...current.presets },
   };
 
   if (patch.reset === true) {
     next.defaultModel = null;
     next.defaultReasoningEffort = null;
+    next.defaultServiceTier = null;
   }
 
   if (patch.defaultModel !== undefined) {
@@ -89,6 +96,20 @@ export function updateRoutingSettings(patch = {}) {
         );
       }
       next.defaultReasoningEffort = effort;
+    }
+  }
+
+  if (patch.defaultServiceTier !== undefined) {
+    if (patch.defaultServiceTier === null || patch.defaultServiceTier === '') {
+      next.defaultServiceTier = null;
+    } else {
+      const tier = String(patch.defaultServiceTier).trim().toLowerCase();
+      if (!ALLOWED_SERVICE_TIERS.has(tier)) {
+        throw new Error(
+          `Invalid service_tier "${tier}". Allowed: ${Array.from(ALLOWED_SERVICE_TIERS).join(', ')}`
+        );
+      }
+      next.defaultServiceTier = tier;
     }
   }
 
@@ -119,6 +140,7 @@ export function readCodexConfigDefaults() {
   const defaults = {
     model: null,
     reasoning_effort: null,
+    service_tier: null,
     config_path: configPath,
   };
   try {
@@ -137,11 +159,85 @@ export function readCodexConfigDefaults() {
       if (effortMatch) {
         defaults.reasoning_effort = effortMatch[1];
       }
+      const tierMatch = /^service_tier\s*=\s*["']([^"']+)["']/.exec(trimmed);
+      if (tierMatch) {
+        defaults.service_tier = tierMatch[1];
+      }
     }
   } catch {
     // ignore read errors
   }
   return defaults;
+}
+
+/**
+ * Inspect non-sensitive local Codex ecosystem metadata (enabled plugins, MCP server names, feature flags).
+ * Never reads auth tokens, secrets, or env values.
+ */
+export function getCodexEcosystemSummary() {
+  const configPath = path.join(getCodexHome(), 'config.toml');
+  const plugins = [];
+  const mcpServers = [];
+  const features = {};
+  try {
+    if (!fs.existsSync(configPath)) {
+      return { plugins, mcp_servers: mcpServers, features };
+    }
+    const lines = fs.readFileSync(configPath, 'utf8').split(/\r?\n/);
+    let currentSection = '';
+    let currentPlugin = null;
+    let currentMcp = null;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+
+      const secMatch = /^\[([^\]]+)\]$/.exec(line);
+      if (secMatch) {
+        currentSection = secMatch[1].trim();
+        currentPlugin = null;
+        currentMcp = null;
+
+        const pluginMatch = /^plugins\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_@.-]+))$/.exec(currentSection);
+        if (pluginMatch) {
+          currentPlugin = {
+            name: pluginMatch[1] || pluginMatch[2] || pluginMatch[3],
+            enabled: true,
+          };
+          plugins.push(currentPlugin);
+          continue;
+        }
+
+        const mcpMatch = /^mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))$/.exec(currentSection);
+        if (mcpMatch) {
+          currentMcp = {
+            name: mcpMatch[1] || mcpMatch[2] || mcpMatch[3],
+            enabled: true,
+          };
+          mcpServers.push(currentMcp);
+        }
+        continue;
+      }
+
+      if (currentPlugin && /^enabled\s*=\s*false\b/i.test(line)) {
+        currentPlugin.enabled = false;
+      } else if (currentMcp && /^enabled\s*=\s*false\b/i.test(line)) {
+        currentMcp.enabled = false;
+      } else if (currentSection === 'features') {
+        const kv = /^([A-Za-z0-9_-]+)\s*=\s*(true|false)\b/i.exec(line);
+        if (kv) {
+          features[kv[1]] = kv[2].toLowerCase() === 'true';
+        }
+      }
+    }
+  } catch {
+    // ignore read/parse errors
+  }
+  return {
+    plugins: plugins.filter((p) => p.enabled).map((p) => p.name),
+    mcp_servers: mcpServers.filter((m) => m.enabled).map((m) => m.name),
+    features,
+  };
 }
 
 export function getModelsCatalog({ includeHidden = false } = {}) {
@@ -160,6 +256,7 @@ export function getModelsCatalog({ includeHidden = false } = {}) {
           slug: m.slug || m.id || m.model,
           display_name: m.display_name || m.name || m.slug || m.id,
           visibility: m.visibility || 'list',
+          context_window: m.context_window || m.max_context_window || null,
           default_reasoning_level: m.default_reasoning_level || null,
           supported_reasoning_levels: (m.supported_reasoning_levels || []).map((lvl) =>
             typeof lvl === 'string' ? lvl : lvl.effort || String(lvl)
@@ -178,6 +275,7 @@ export function getModelsCatalog({ includeHidden = false } = {}) {
   const effectiveDefaults = {
     model: routing.defaultModel || codexDefaults.model,
     reasoning_effort: routing.defaultReasoningEffort || codexDefaults.reasoning_effort,
+    service_tier: routing.defaultServiceTier || codexDefaults.service_tier || 'default',
   };
 
   return {
@@ -188,7 +286,7 @@ export function getModelsCatalog({ includeHidden = false } = {}) {
   };
 }
 
-export function resolveEffectiveModelConfig({ model, reasoning_effort, preset } = {}) {
+export function resolveEffectiveModelConfig({ model, reasoning_effort, service_tier, preset } = {}) {
   const routing = getRoutingSettings();
   const codexDefaults = readCodexConfigDefaults();
 
@@ -208,22 +306,32 @@ export function resolveEffectiveModelConfig({ model, reasoning_effort, preset } 
   const explicitModel = model && String(model).trim() ? String(model).trim() : null;
   const explicitEffort =
     reasoning_effort && String(reasoning_effort).trim() ? String(reasoning_effort).trim() : null;
+  const explicitTier =
+    service_tier && String(service_tier).trim() ? String(service_tier).trim().toLowerCase() : null;
 
   if (explicitEffort && !ALLOWED_REASONING_EFFORTS.has(explicitEffort)) {
     throw new Error(
       `Invalid reasoning_effort "${explicitEffort}". Allowed: ${Array.from(ALLOWED_REASONING_EFFORTS).join(', ')}`
     );
   }
+  if (explicitTier && !ALLOWED_SERVICE_TIERS.has(explicitTier)) {
+    throw new Error(
+      `Invalid service_tier "${explicitTier}". Allowed: ${Array.from(ALLOWED_SERVICE_TIERS).join(', ')}`
+    );
+  }
 
   const cliModelArg = explicitModel || presetConfig?.model || routing.defaultModel || null;
   const cliEffortArg =
     explicitEffort || presetConfig?.reasoning_effort || routing.defaultReasoningEffort || null;
+  const cliServiceTierArg = explicitTier || routing.defaultServiceTier || null;
 
   return {
     effectiveModel: cliModelArg || codexDefaults.model || 'default',
     effectiveReasoningEffort: cliEffortArg || codexDefaults.reasoning_effort || 'default',
+    effectiveServiceTier: cliServiceTierArg || codexDefaults.service_tier || 'default',
     cliModelArg,
     cliEffortArg,
+    cliServiceTierArg,
     presetUsed,
   };
 }

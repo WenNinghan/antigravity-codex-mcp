@@ -97,12 +97,13 @@ function resolveDefaultModels({ implement_model, review_model } = {}) {
     (typeof implement_model === 'string' && implement_model.trim()) ||
     routing?.defaultModel ||
     routing?.presets?.deep?.model ||
-    'gpt-6.2-astra';
+    'gpt-6.3-astra';
   const revModel =
     (typeof review_model === 'string' && review_model.trim()) ||
     routing?.presets?.fast?.model ||
-    'gpt-6.2-sol';
-  return { implModel, revModel };
+    'gpt-6.3-astra';
+  const defaultEffort = routing?.defaultReasoningEffort || 'medium';
+  return { implModel, revModel, defaultEffort };
 }
 
 function buildStepSummary(step) {
@@ -344,7 +345,7 @@ function buildDynamicReworkRoundSteps({
     title: `0${round * 2 + 1} · 第 ${round} 轮原会话返工`,
     role: 'rework',
     model: implModel,
-    reasoning_effort: 'high',
+    reasoning_effort: 'medium',
     preset: null,
     sandbox: 'workspace-write',
     depends_on: [prevReviewStepId],
@@ -444,7 +445,7 @@ export function buildWorkbookPlan({
   const safeCwd = String(cwd || '').trim();
   const verifyCmd = typeof verify_cmd === 'string' && verify_cmd.trim() ? verify_cmd.trim() : null;
   const useOutputSchema = use_output_schema !== false;
-  const { implModel, revModel } = resolveDefaultModels({ implement_model, review_model });
+  const { implModel, revModel, defaultEffort } = resolveDefaultModels({ implement_model, review_model });
 
   if (mode === 'custom') {
     if (!Array.isArray(steps) || steps.length === 0) {
@@ -464,7 +465,7 @@ export function buildWorkbookPlan({
         title: '01 · 安全与并发专项审计',
         role: 'audit',
         model: revModel,
-        reasoning_effort: 'high',
+        reasoning_effort: defaultEffort,
         preset: null,
         sandbox: 'read-only',
         depends_on: [],
@@ -488,7 +489,7 @@ export function buildWorkbookPlan({
         title: '02 · 状态机与边界专项审计',
         role: 'audit',
         model: implModel,
-        reasoning_effort: 'high',
+        reasoning_effort: defaultEffort,
         preset: null,
         sandbox: 'read-only',
         depends_on: [],
@@ -546,7 +547,7 @@ export function buildWorkbookPlan({
       title: '01 · 核心实现与自测',
       role: 'implement',
       model: implModel,
-      reasoning_effort: 'high',
+      reasoning_effort: defaultEffort,
       preset: null,
       sandbox: 'workspace-write',
       depends_on: [],
@@ -597,7 +598,7 @@ export function buildWorkbookPlan({
         title: '01c · 测试失败快速修复',
         role: 'rework',
         model: implModel,
-        reasoning_effort: 'high',
+        reasoning_effort: defaultEffort,
         preset: null,
         sandbox: 'workspace-write',
         depends_on: ['gate-1'],
@@ -640,7 +641,7 @@ export function buildWorkbookPlan({
       title: '02 · 跨模型对抗审查',
       role: 'review',
       model: revModel,
-      reasoning_effort: 'high',
+      reasoning_effort: defaultEffort,
       preset: null,
       sandbox: 'read-only',
       depends_on: reviewDependsOn,
@@ -663,7 +664,7 @@ export function buildWorkbookPlan({
       title: '03 · 原会话定点返工',
       role: 'rework',
       model: implModel,
-      reasoning_effort: 'high',
+      reasoning_effort: defaultEffort,
       preset: null,
       sandbox: 'workspace-write',
       depends_on: ['step-2'],

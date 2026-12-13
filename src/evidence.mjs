@@ -145,6 +145,47 @@ export function collectGitEvidence(cwd, baseline = null, recordedFileChanges = [
 }
 
 /**
+ * Collect a size-capped unified git diff (unstaged + staged) for on-demand side-pane inspection.
+ */
+export function collectGitUnifiedDiff(cwd, { maxChars = 48_000, files = [] } = {}) {
+  if (!cwd) {
+    return { is_git: false, diff: '', truncated: false };
+  }
+  const inside = runGitSync(['rev-parse', '--is-inside-work-tree'], cwd);
+  if (!inside || inside.trim() !== 'true') {
+    return { is_git: false, diff: '', truncated: false };
+  }
+
+  const fileFilter = Array.isArray(files)
+    ? files.map((f) => String(f || '').trim()).filter((f) => f && !f.startsWith('-')).slice(0, 40)
+    : [];
+  const pathSpec = fileFilter.length > 0 ? ['--', ...fileFilter] : [];
+
+  const unstaged = runGitSync(['diff', '--no-color', '--unified=3', ...pathSpec], cwd) || '';
+  const staged = runGitSync(['diff', '--cached', '--no-color', '--unified=3', ...pathSpec], cwd) || '';
+
+  let combined = [unstaged.trim(), staged.trim()].filter(Boolean).join('\n\n');
+  if (!combined && fileFilter.length > 0) {
+    // Retry without pathspec in case recorded paths differed from git root relative paths
+    const allUnstaged = runGitSync(['diff', '--no-color', '--unified=3'], cwd) || '';
+    const allStaged = runGitSync(['diff', '--cached', '--no-color', '--unified=3'], cwd) || '';
+    combined = [allUnstaged.trim(), allStaged.trim()].filter(Boolean).join('\n\n');
+  }
+
+  let truncated = false;
+  if (combined.length > maxChars) {
+    combined = `${combined.slice(0, maxChars)}\n... [diff truncated at ${maxChars} chars]`;
+    truncated = true;
+  }
+
+  return {
+    is_git: true,
+    diff: combined,
+    truncated,
+  };
+}
+
+/**
  * Build a compact, context-safe summary of shell commands executed by Codex.
  * Guarantees failed commands are retained when capping to `maxItems`.
  */

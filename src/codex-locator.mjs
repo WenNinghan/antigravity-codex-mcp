@@ -350,3 +350,39 @@ export function getCodexInfo({ forceRefresh = false } = {}) {
     };
   }
 }
+
+/**
+ * Run `codex doctor` safely to inspect local Codex auth, config, and runtime health.
+ * Never throws; strips ANSI escape codes for clean JSON/UI display.
+ */
+export function runCodexDoctor({ timeoutMs = 10_000 } = {}) {
+  const startedAt = Date.now();
+  try {
+    const { path: codexBin } = resolveCodexBinary();
+    const out = execFileSync(codexBin, ['doctor'], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const clean = String(out || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+    return {
+      ok: true,
+      output: clean.slice(0, 6000),
+      elapsed_ms: Date.now() - startedAt,
+    };
+  } catch (err) {
+    const stdout = err?.stdout ? String(err.stdout) : '';
+    const stderr = err?.stderr ? String(err.stderr) : '';
+    const combined = [stdout, stderr, err?.message]
+      .filter(Boolean)
+      .join('\n')
+      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+      .trim();
+    return {
+      ok: false,
+      output: combined.slice(0, 6000) || 'codex doctor unavailable on this CLI version',
+      elapsed_ms: Date.now() - startedAt,
+    };
+  }
+}

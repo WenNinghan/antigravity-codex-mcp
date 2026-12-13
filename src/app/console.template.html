@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Codex 终端监控</title>
+  <!-- INLINE_KATEX_CSS -->
   <style>
     :root, :root[data-theme="dark"] {
       --canvas: #0f1218;
@@ -698,21 +699,42 @@
     }
     .md-prose h1 { font-size: 16px; }
     .md-prose h2 { font-size: 14.5px; }
-    .md-prose h3, .md-prose h4 { font-size: 13.5px; }
+    .md-prose h3, .md-prose h4, .md-prose h5, .md-prose h6 { font-size: 13.5px; }
     .md-prose p { margin: 0 0 10px; }
     .md-prose ul, .md-prose ol { margin: 4px 0 10px; padding-left: 20px; }
     .md-prose li { margin: 3px 0; }
+    .md-prose li > ul, .md-prose li > ol { margin: 3px 0 4px; }
+    .md-prose li:has(> input[type="checkbox"]) { list-style: none; margin-left: -15px; }
+    .md-prose input[type="checkbox"] {
+      accent-color: var(--role-impl);
+      margin-right: 6px;
+      vertical-align: middle;
+    }
     .md-prose blockquote {
       margin: 8px 0;
-      padding: 2px 0 2px 12px;
+      padding: 4px 0 4px 12px;
       border-left: 2px solid var(--hairline);
       color: var(--ink-2);
     }
+    .md-prose blockquote > :last-child { margin-bottom: 0; }
     .md-prose hr {
       border: none;
       border-top: 1px solid var(--hairline);
       margin: 12px 0;
     }
+
+    /* KaTeX Math Rendering */
+    .math-display {
+      overflow-x: auto;
+      overflow-y: hidden;
+      margin: 10px 0;
+      padding: 6px 4px;
+      text-align: center;
+      max-width: 100%;
+    }
+    .math-display .katex-display { margin: 0; }
+    .math-inline .katex { font-size: 1.04em; }
+    .katex { color: var(--ink); }
 
     .inline-code {
       font-family: var(--mono);
@@ -730,12 +752,35 @@
       background: var(--block-bg);
       overflow: hidden;
     }
-    .code-lang {
-      padding: 3px 10px;
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 3px 8px 3px 10px;
+      border-bottom: 1px solid var(--hairline-soft);
+      background: rgba(125, 138, 155, 0.05);
+    }
+    .code-lang-tag {
       font-family: var(--mono);
       font-size: 10.5px;
       color: var(--ink-muted);
-      border-bottom: 1px solid var(--hairline-soft);
+      text-transform: lowercase;
+    }
+    .code-copy-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: inherit;
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .code-copy-btn:hover {
+      background: var(--hover);
+      border-color: var(--hairline-soft);
+      color: var(--ink);
     }
     .code-block pre {
       margin: 0;
@@ -746,6 +791,468 @@
       line-height: 1.55;
       color: var(--ink);
     }
+
+    /* Syntax Highlighting (highlight.js) - Dark & Light editorial palette */
+    .hljs { background: transparent; color: var(--ink); }
+    .hljs-comment, .hljs-quote { color: #7d8590; font-style: italic; }
+    .hljs-keyword, .hljs-selector-tag, .hljs-subst { color: #ff7b72; font-weight: 500; }
+    .hljs-string, .hljs-doctag, .hljs-regexp { color: #a5d6ff; }
+    .hljs-number, .hljs-literal, .hljs-variable.constant_ { color: #79c0ff; }
+    .hljs-title, .hljs-title.function_, .hljs-section { color: #d2a8ff; }
+    .hljs-type, .hljs-title.class_, .hljs-built_in { color: #ffa657; }
+    .hljs-attr, .hljs-attribute, .hljs-property { color: #79c0ff; }
+    .hljs-meta, .hljs-symbol, .hljs-bullet { color: #56d364; }
+    .hljs-addition { color: #aff5b4; background: rgba(46, 160, 67, 0.16); }
+    .hljs-deletion { color: #ffdcd7; background: rgba(248, 81, 73, 0.16); }
+
+    :root[data-theme="light"] .hljs-comment, :root[data-theme="light"] .hljs-quote { color: #6e7781; }
+    :root[data-theme="light"] .hljs-keyword, :root[data-theme="light"] .hljs-selector-tag { color: #cf222e; }
+    :root[data-theme="light"] .hljs-string, :root[data-theme="light"] .hljs-doctag { color: #0a3069; }
+    :root[data-theme="light"] .hljs-number, :root[data-theme="light"] .hljs-literal { color: #0550ae; }
+    :root[data-theme="light"] .hljs-title, :root[data-theme="light"] .hljs-title.function_ { color: #8250df; }
+    :root[data-theme="light"] .hljs-type, :root[data-theme="light"] .hljs-built_in { color: #953800; }
+    :root[data-theme="light"] .hljs-attr, :root[data-theme="light"] .hljs-property { color: #0550ae; }
+    :root[data-theme="light"] .hljs-meta { color: #116329; }
+
+    /* Unified Diff Viewer */
+    .diff-body {
+      padding: 6px 0;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+    }
+    .diff-line {
+      padding: 0 12px;
+      white-space: pre;
+      min-width: max-content;
+    }
+    .diff-line.diff-add {
+      background: rgba(63, 185, 80, 0.14);
+      color: var(--green);
+    }
+    .diff-line.diff-del {
+      background: rgba(229, 107, 111, 0.14);
+      color: var(--red);
+    }
+    .diff-line.diff-hunk {
+      background: rgba(106, 169, 255, 0.11);
+      color: var(--blue);
+      padding-top: 2px;
+      padding-bottom: 2px;
+    }
+    .diff-line.diff-meta, .diff-line.diff-file-hdr {
+      color: var(--ink-2);
+      font-weight: 600;
+      background: rgba(125, 138, 155, 0.08);
+    }
+    .diff-line.diff-ctx { color: var(--ink-2); }
+
+    /* Structured Review / Audit Card */
+    .structured-card {
+      border: 1px solid var(--hairline);
+      border-radius: 7px;
+      background: var(--surface);
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .sc-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .verdict-pill.audit {
+      color: var(--blue);
+      background: rgba(106, 169, 255, 0.15);
+    }
+    .sc-count {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .sc-summary { font-size: 13px; color: var(--ink); }
+    .sc-issues {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .sc-issue {
+      border: 1px solid var(--hairline-soft);
+      border-radius: 6px;
+      background: var(--canvas);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .sc-issue-head {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .sc-sev {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      flex-shrink: 0;
+    }
+    .sc-sev.sev-p0 { color: var(--red); background: rgba(229, 107, 111, 0.16); }
+    .sc-sev.sev-p1 { color: var(--amber); background: rgba(210, 153, 34, 0.16); }
+    .sc-sev.sev-p2 { color: var(--blue); background: rgba(106, 169, 255, 0.15); }
+    .sc-sev.sev-info { color: var(--ink-2); background: var(--code-bg); }
+    .sc-issue-title { font-size: 12.5px; color: var(--ink); }
+    .sc-issue-body { font-size: 12.5px; color: var(--ink-2); }
+    .sc-issue-fix {
+      font-size: 12px;
+      padding: 5px 8px;
+      border-left: 2px solid var(--role-impl);
+      background: rgba(56, 178, 172, 0.07);
+      color: var(--ink);
+    }
+    .sc-fix-label { font-weight: 600; color: var(--role-impl); }
+    .sc-notes { font-size: 12.5px; color: var(--ink-2); }
+    .sc-notes-title { font-weight: 600; margin-bottom: 4px; }
+    .sc-raw summary {
+      cursor: pointer;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      user-select: none;
+    }
+    .sc-raw summary:hover { color: var(--ink); }
+
+    /* Rich Codex Native Tool Cards (MCP / Search / Plan / Subagent / Image / Diff Bar) */
+    .cli-rich-card {
+      margin: 3px 0;
+      padding: 7px 10px;
+      border: 1px solid var(--hairline-soft);
+      border-left: 2px solid var(--blue);
+      border-radius: 5px;
+      background: var(--surface);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .cli-rich-card.kind-mcp { border-left-color: var(--role-impl); }
+    .cli-rich-card.kind-search { border-left-color: var(--blue); }
+    .cli-rich-card.kind-plan { border-left-color: var(--amber); }
+    .cli-rich-card.kind-subagent { border-left-color: var(--role-rev); }
+    .cli-rich-card.failed { border-left-color: var(--red); }
+    .cli-rich-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .cli-rich-title { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cli-rich-meta { color: var(--ink-muted); font-size: 10.5px; flex-shrink: 0; }
+    .cli-plan-list {
+      list-style: none;
+      margin: 2px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .cli-plan-list li {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .cli-plan-list li.done { color: var(--ink-muted); text-decoration: line-through; }
+    .cli-plan-list li.active { color: var(--ink); font-weight: 500; }
+    .cli-search-sources {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .cli-search-chip {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline);
+      background: var(--canvas);
+      color: var(--blue);
+      text-decoration: none;
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cli-search-chip:hover { border-color: var(--blue); }
+    .cli-compaction {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 6px 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .cli-compaction::before, .cli-compaction::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--hairline);
+    }
+
+    /* Local / Generated Image Cards & Lightbox */
+    .md-img-wrap {
+      margin: 8px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .md-img {
+      max-width: 100%;
+      max-height: 360px;
+      object-fit: contain;
+      border-radius: 6px;
+      border: 1px solid var(--hairline);
+      background: var(--block-bg);
+      cursor: zoom-in;
+      align-self: flex-start;
+    }
+    .md-img-wrap figcaption {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .md-img-placeholder {
+      padding: 10px 12px;
+      border: 1px dashed var(--hairline);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .img-lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      background: rgba(10, 12, 16, 0.86);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      cursor: zoom-out;
+    }
+    .img-lightbox img {
+      max-width: 94vw;
+      max-height: 90vh;
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+    }
+
+    /* Changed Files + Lazy Diff Bar */
+    .files-diff-bar {
+      margin-top: 6px;
+      border: 1px solid var(--hairline);
+      border-radius: 6px;
+      background: var(--surface);
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .files-diff-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .files-chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-items: center;
+      flex: 1;
+      min-width: 0;
+    }
+    .files-diff-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-2);
+    }
+    .file-chip {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--hairline);
+      background: var(--canvas);
+      color: var(--blue);
+      cursor: pointer;
+    }
+    .file-chip:hover { border-color: var(--blue); }
+
+    /* Adaptive Bottom Interactive Composer Bar */
+    .composer-bar {
+      flex-shrink: 0;
+      border-top: 1px solid var(--hairline);
+      background: var(--surface);
+      padding: 7px 12px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .composer-mode-tag {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(56, 178, 172, 0.14);
+      color: var(--role-impl);
+      flex-shrink: 0;
+    }
+    .composer-mode-tag.steer {
+      background: rgba(106, 169, 255, 0.16);
+      color: var(--blue);
+    }
+    .composer-input {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 5px;
+      border: 1px solid var(--hairline);
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+    .composer-input:focus { border-color: var(--role-impl); }
+    .composer-btn {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 5px;
+      border: 1px solid var(--hairline);
+      background: var(--canvas);
+      color: var(--ink-2);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .composer-btn:hover { background: var(--hover); color: var(--ink); }
+    .composer-btn.primary {
+      background: var(--role-impl);
+      border-color: var(--role-impl);
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .composer-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Diagnostics Popover */
+    .diag-popover {
+      right: 12px;
+      width: min(360px, calc(100vw - 24px));
+      max-height: 72vh;
+      padding: 12px;
+      gap: 9px;
+      overflow-y: auto;
+    }
+    .diag-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ink-2);
+    }
+    .diag-row strong { color: var(--ink); font-family: var(--mono); font-weight: 600; }
+    .diag-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .diag-chip {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--hairline);
+      background: var(--canvas);
+      color: var(--ink-2);
+    }
+    .diag-doctor-out {
+      margin: 0;
+      padding: 8px;
+      border-radius: 5px;
+      border: 1px solid var(--hairline);
+      background: var(--canvas);
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--ink-2);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 190px;
+      overflow-y: auto;
+    }
+    .pop-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 6px 8px 0;
+      border-bottom: 1px solid var(--hairline-soft);
+    }
+    .pop-tab {
+      border: none;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 8px 6px;
+      cursor: pointer;
+    }
+    .pop-tab.active {
+      color: var(--ink);
+      border-bottom-color: var(--role-impl);
+    }
+    .engine-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .engine-badge .dot { width: 6px; height: 6px; }
+    .ctx-meter {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin-left: 6px;
+    }
+    .ctx-meter-bar {
+      width: 46px;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--hairline);
+      overflow: hidden;
+      display: inline-block;
+    }
+    .ctx-meter-fill {
+      height: 100%;
+      background: var(--role-impl);
+      display: block;
+    }
+    .ctx-meter-fill.warn { background: var(--amber); }
+    .ctx-meter-fill.danger { background: var(--red); }
 
     .table-wrap {
       overflow-x: auto;
@@ -1021,7 +1528,12 @@
         </button>
       </div>
       <div class="topbar-right">
-        <button type="button" class="ghost-btn mono" id="model-picker-btn" aria-expanded="false" title="配置默认 GPT 模型与推理强度">default</button>
+        <button type="button" class="ghost-btn mono engine-badge" id="diag-picker-btn" aria-expanded="false" title="查看 Codex 引擎、插件/MCP 生态与健康体检">
+          <span class="dot completed" id="engine-dot"></span>
+          <span id="engine-label">exec</span>
+        </button>
+        <button type="button" class="ghost-btn mono" id="model-picker-btn" aria-expanded="false" title="配置默认 GPT 模型、推理强度与加速档位">default</button>
+        <button type="button" class="ghost-btn" id="collapse-cmds-btn" title="一键折叠或展开命令详情">精简</button>
         <button type="button" class="ghost-btn" id="raw-toggle-btn" title="切换原始 CLI 日志">Raw</button>
         <button type="button" class="stop-btn hidden" id="stop-job-btn">Stop</button>
       </div>
@@ -1033,10 +1545,18 @@
           <div class="cli-header-line1"><span>&gt;_ OpenAI Codex Workbook</span><span id="empty-ver"></span></div>
           <div class="cli-header-line2">等待从 Antigravity 发起 Workbook 自动接力或 Codex 任务...</div>
         </div>
-        <p>当 Antigravity 调用 <code>codex_workbook</code> 或 <code>codex_run</code> 时，执行流与审查返工将在此自动呈献。</p>
+        <p>当 Antigravity 调用 <code>codex_workbook</code> 或 <code>codex_run</code> 时，实时执行流、公式排版、Diff 与审查返工将在此自动呈献。</p>
       </div>
       <div class="viewport-inner hidden" id="viewport-inner"></div>
     </main>
+
+    <form class="composer-bar hidden" id="composer-bar" autocomplete="off">
+      <span class="composer-mode-tag" id="composer-mode-tag">追问</span>
+      <input type="text" class="composer-input" id="composer-input" placeholder="输入追问指令（回车直接继续当前 Codex 会话）..." />
+      <button type="submit" class="composer-btn primary" id="composer-send-btn">发送</button>
+      <button type="button" class="composer-btn hidden" id="composer-fork-btn" title="基于当前会话分叉一条独立新分支（自动共享已预热上下文）">Fork</button>
+      <button type="button" class="composer-btn hidden" id="composer-review-btn" title="对当前工作区未提交代码发起只读 codex_review">Review</button>
+    </form>
 
     <footer class="footer">
       <div class="footer-left" id="footer-status">就绪</div>
@@ -1051,6 +1571,10 @@
     <div class="popover-backdrop hidden" id="popover-backdrop"></div>
 
     <div class="popover session-popover hidden" id="session-popover" role="dialog" aria-label="选择 Workbook 或任务">
+      <div class="pop-tabs" id="session-tabs">
+        <button type="button" class="pop-tab active" data-session-tab="mcp">MCP 协作任务</button>
+        <button type="button" class="pop-tab hidden" id="native-threads-tab" data-session-tab="native">本机 Codex 会话</button>
+      </div>
       <div class="pop-head">
         <input class="pop-input" id="session-search" type="search" placeholder="搜索 Workbook、任务组或模型..." />
       </div>
@@ -1072,6 +1596,16 @@
           <option value="xhigh">xhigh</option>
           <option value="max">max</option>
           <option value="ultra">ultra</option>
+          <option value="persistent">persistent</option>
+        </select>
+      </div>
+      <div class="pop-field">
+        <label for="default-tier-select">速度档位 (service_tier)</label>
+        <select class="pop-select" id="default-tier-select">
+          <option value="">继承 config.toml</option>
+          <option value="default">default（标准）</option>
+          <option value="fast">fast（加速模式）</option>
+          <option value="ultrafast">ultrafast（极速模式）</option>
         </select>
       </div>
       <div class="pop-actions">
@@ -1080,6 +1614,30 @@
       </div>
       <div class="pop-presets" id="preset-chips"></div>
     </div>
+
+    <div class="popover diag-popover hidden" id="diag-popover" role="dialog" aria-label="Codex 引擎与环境体检">
+      <div class="diag-row"><span>激活引擎</span><strong id="diag-engine">exec</strong></div>
+      <div class="diag-row"><span>Codex CLI</span><strong id="diag-cli-ver">-</strong></div>
+      <div class="diag-row"><span>服务档位</span><strong id="diag-tier">default</strong></div>
+      <div class="diag-row hidden" id="diag-account-row"><span>账号与配额</span><strong id="diag-account"></strong></div>
+      <div class="diag-row hidden" id="diag-fallback-row"><span>降级原因</span><strong id="diag-fallback-reason" style="color:var(--amber);"></strong></div>
+      <div class="pop-field">
+        <label>已启用 Codex 插件 (<span id="diag-plugin-count">0</span>)</label>
+        <div class="diag-chips" id="diag-plugins"></div>
+      </div>
+      <div class="pop-field">
+        <label>已挂载 Codex MCP (<span id="diag-mcp-count">0</span>)</label>
+        <div class="diag-chips" id="diag-mcps"></div>
+      </div>
+      <div class="pop-actions">
+        <button type="button" class="pop-btn primary" id="run-doctor-btn">运行 codex doctor 体检</button>
+      </div>
+      <pre class="diag-doctor-out hidden" id="diag-doctor-out"></pre>
+    </div>
+  </div>
+
+  <div class="img-lightbox hidden" id="img-lightbox" title="点击关闭预览">
+    <img id="img-lightbox-src" alt="预览图片" />
   </div>
 
   <div class="toast" id="toast"></div>

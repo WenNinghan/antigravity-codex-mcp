@@ -5,12 +5,19 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { getCodexInfo, resolveCodexBinary } from './codex-locator.mjs';
+import { defaultEngineRouter } from './engines/engine-router.mjs';
 import {
   captureGitBaseline,
   collectGitEvidence,
+  collectGitUnifiedDiff,
   runVerifyCommand,
   summarizeCommands,
 } from './evidence.mjs';
+import {
+  formatItemTerminalLines,
+  normalizeCodexItem,
+  summarizeNormalizedItem,
+} from './event-normalizer.mjs';
 import {
   buildJobSummary,
   enqueueJobPersist,
@@ -23,7 +30,12 @@ import {
   markStaleRunningJobsInterrupted,
   saveJobRecord,
 } from './ledger.mjs';
-import { getModelsCatalog, getRoutingSettings, resolveEffectiveModelConfig } from './models-catalog.mjs';
+import {
+  getCodexEcosystemSummary,
+  getModelsCatalog,
+  getRoutingSettings,
+  resolveEffectiveModelConfig,
+} from './models-catalog.mjs';
 import {
   parseStructuredOutput,
   resolveOutputSchema,
@@ -183,66 +195,26 @@ function appendJsonTerminalLines(job, event) {
     pushTerminalLine(job, 'error', `[ERROR] ${event.message || JSON.stringify(event)}`);
     return;
   }
-  if (type === 'item.started' && event.item?.type === 'command_execution') {
-    pushTerminalLine(job, 'cmd', `$ ${event.item.command || ''}`);
-    return;
-  }
-  if (type === 'item.completed') {
-    const item = event.item || {};
-    const itemType = item.type;
-    if (itemType === 'command_execution') {
-      pushTerminalLine(job, 'info', `[EXIT ${item.exit_code ?? '?'}] ${item.command || ''}`);
-      const rawOut = item.aggregated_output ?? item.output ?? '';
-      if (typeof rawOut === 'string' && rawOut.trim()) {
-        const lines = rawOut.split(/\r?\n/).slice(0, 25);
-        for (const l of lines) {
-          if (l.trim()) {
-            pushTerminalLine(job, 'stdout', l.slice(0, 400));
-          }
-        }
-      }
-      return;
-    }
-    if (itemType === 'file_change') {
-      const changes = Array.isArray(item.changes) ? item.changes : [];
-      if (changes.length === 0) {
-        pushTerminalLine(job, 'file', '[FILE] modified files');
-      } else {
-        for (const ch of changes.slice(0, 20)) {
-          const p = ch?.path || ch?.file || JSON.stringify(ch);
-          const k = ch?.kind ? `${ch.kind} ` : '';
-          pushTerminalLine(job, 'file', `[FILE] ${k}${p}`);
-        }
-      }
-      return;
-    }
-    if (itemType === 'reasoning') {
-      const summaryText =
-        typeof item.text === 'string'
-          ? item.text
-          : Array.isArray(item.summary)
-            ? item.summary.join(' ')
-            : '';
-      if (summaryText.trim()) {
-        pushTerminalLine(job, 'info', `[THINK] ${truncateText(summaryText, 240)}`);
-      }
-      return;
-    }
-    if (itemType === 'agent_message') {
-      const msg = String(item.text || '');
-      const lines = msg.split(/\r?\n/).slice(0, 80);
-      let first = true;
-      for (const l of lines) {
-        if (!l.trim() && first) continue;
-        pushTerminalLine(job, 'agent', first ? `[CODEX] ${l}` : `        ${l}`);
-        first = false;
-      }
-      return;
-    }
-    if (itemType === 'error') {
-      pushTerminalLine(job, 'error', `[ERROR] ${item.message || JSON.stringify(item)}`);
+  if (type === 'item.started' || type === 'item.completed') {
+    const phase = type === 'item.started' ? 'started' : 'completed';
+    const norm = normalizeCodexItem(event.item, { phase });
+    if (!norm) return;
+    for (const line of formatItemTerminalLines(norm, { phase })) {
+      pushTerminalLine(job, line.level, line.text);
     }
   }
+}
+
+function upsertTranscriptItem(job, norm) {
+  if (!norm) return;
+  if (norm.id) {
+    const existing = job.transcriptItems.find((x) => x.kind === norm.kind && x.id === norm.id);
+    if (existing) {
+      Object.assign(existing, norm);
+      return;
+    }
+  }
+  pushRing(job.transcriptItems, norm, MAX_TRANSCRIPT_ITEMS);
 }
 
 function appendJsonTranscriptItem(job, event) {
@@ -273,113 +245,34 @@ function appendJsonTranscriptItem(job, event) {
     return;
   }
 
-  if (type === 'item.started' && event.item?.type === 'command_execution') {
-    pushRing(
-      job.transcriptItems,
-      {
-        id: event.item.id || null,
-        kind: 'command',
-        command: event.item.command || '',
-        status: 'running',
-        exit_code: null,
-        output: '',
-      },
-      MAX_TRANSCRIPT_ITEMS
-    );
-    return;
-  }
+  if (type === 'item.started' || type === 'item.completed') {
+    const phase = type === 'item.started' ? 'started' : 'completed';
+    const norm = normalizeCodexItem(event.item, { phase });
+    if (!norm) return;
 
-  if (type === 'item.completed') {
-    const item = event.item || {};
-    const itemType = item.type;
-    if (itemType === 'command_execution') {
-      const rawOut = String(item.aggregated_output ?? item.output ?? '').slice(0, 8000);
-      const existing = item.id
-        ? job.transcriptItems.find((x) => x.kind === 'command' && x.id === item.id)
-        : null;
-      if (existing) {
-        existing.status = 'done';
-        existing.exit_code = item.exit_code ?? null;
-        existing.output = rawOut;
-      } else {
-        pushRing(
-          job.transcriptItems,
-          {
-            id: item.id || null,
-            kind: 'command',
-            command: item.command || '',
-            status: 'done',
-            exit_code: item.exit_code ?? null,
-            output: rawOut,
-          },
-          MAX_TRANSCRIPT_ITEMS
-        );
+    if (norm.kind === 'file_change' && phase === 'completed') {
+      for (const ch of norm.changes || []) {
+        if (ch?.path) job.recordedFileChanges.push(ch.path);
+      }
+      if (norm.diff) {
+        job.liveDiff = [job.liveDiff, norm.diff].filter(Boolean).join('\n').slice(-48_000);
+      }
+    }
+
+    if (phase === 'started') {
+      if (
+        norm.kind === 'command' ||
+        norm.kind === 'mcp_tool_call' ||
+        norm.kind === 'web_search' ||
+        norm.kind === 'subagent' ||
+        norm.kind === 'plan'
+      ) {
+        upsertTranscriptItem(job, norm);
       }
       return;
     }
 
-    if (itemType === 'file_change') {
-      const changes = Array.isArray(item.changes) ? item.changes : [];
-      for (const ch of changes) {
-        const p = ch?.path || ch?.file;
-        if (p) job.recordedFileChanges.push(p);
-      }
-      pushRing(
-        job.transcriptItems,
-        {
-          kind: 'file_change',
-          changes,
-        },
-        MAX_TRANSCRIPT_ITEMS
-      );
-      return;
-    }
-
-    if (itemType === 'reasoning') {
-      const summaryText =
-        typeof item.text === 'string'
-          ? item.text
-          : Array.isArray(item.summary)
-            ? item.summary.join(' ')
-            : '';
-      if (summaryText.trim()) {
-        pushRing(
-          job.transcriptItems,
-          {
-            kind: 'reasoning',
-            text: summaryText.trim(),
-          },
-          MAX_TRANSCRIPT_ITEMS
-        );
-      }
-      return;
-    }
-
-    if (itemType === 'agent_message') {
-      const text = String(item.text || '');
-      if (text.trim()) {
-        pushRing(
-          job.transcriptItems,
-          {
-            kind: 'agent_message',
-            text,
-          },
-          MAX_TRANSCRIPT_ITEMS
-        );
-      }
-      return;
-    }
-
-    if (itemType === 'error') {
-      pushRing(
-        job.transcriptItems,
-        {
-          kind: 'error',
-          text: String(item.message || JSON.stringify(item)),
-        },
-        MAX_TRANSCRIPT_ITEMS
-      );
-    }
+    upsertTranscriptItem(job, norm);
   }
 }
 
@@ -439,23 +332,13 @@ function summarizeJsonEvent(event) {
     return truncateText(`error: ${event.message || JSON.stringify(event)}`);
   }
   if (type === 'item.started' || type === 'item.completed') {
+    const phase = type === 'item.started' ? 'started' : 'completed';
+    const norm = normalizeCodexItem(event.item, { phase });
+    if (norm) {
+      return summarizeNormalizedItem(norm, { phase });
+    }
     const item = event.item || {};
     const itemType = item.type || 'item';
-    if (itemType === 'agent_message') {
-      return truncateText(`${type} [agent_message]: ${item.text || ''}`);
-    }
-    if (itemType === 'command_execution') {
-      const cmd = item.command || '';
-      const exit = item.exit_code !== undefined ? ` exit=${item.exit_code}` : '';
-      return truncateText(`${type} [command${exit}]: ${cmd}`);
-    }
-    if (itemType === 'file_change') {
-      const count = Array.isArray(item.changes) ? item.changes.length : '';
-      return truncateText(`${type} [file_change${count ? ` x${count}` : ''}]`);
-    }
-    if (itemType === 'error') {
-      return truncateText(`${type} [error]: ${item.message || ''}`);
-    }
     return truncateText(`${type} [${itemType}]: ${item.text || item.status || ''}`);
   }
   return truncateText(type);
@@ -467,6 +350,8 @@ function buildLedgerRecord(job) {
   return {
     job_id: job.id,
     kind: job.kind,
+    engine: job.engine || 'exec',
+    revision: job.revision || 0,
     group: job.group,
     task_name: job.taskName,
     status: job.status,
@@ -474,6 +359,7 @@ function buildLedgerRecord(job) {
     parent_session_id: job.parentSessionId || null,
     model: job.model,
     reasoning_effort: job.reasoningEffort,
+    service_tier: job.serviceTier || 'default',
     preset: job.preset,
     sandbox: job.sandbox,
     cwd: job.cwd,
@@ -490,8 +376,11 @@ function buildLedgerRecord(job) {
     exit_code: job.exitCode,
     signal: job.signal,
     usage: job.usage,
+    context_usage: job.contextUsage || null,
+    pending_approval: job.pendingApproval || null,
     changed_files: [...job.changedFiles],
     git_diff_stat: job.gitDiffStat || '',
+    has_live_diff: Boolean(job.liveDiff),
     commands_summary: job.commandsSummary.map((c) => ({ ...c })),
     verify_result: job.verifyResult || null,
     structured_output: job.structuredOutput || null,
@@ -505,6 +394,7 @@ function buildLedgerRecord(job) {
 }
 
 function persistJob(job, { force = false, sync = false } = {}) {
+  job.revision = (job.revision || 0) + 1;
   const now = Date.now();
   if (!force && !sync && now - job.lastLedgerFlushAt < LEDGER_THROTTLE_MS) {
     return;
@@ -537,9 +427,10 @@ function cleanupTempFile(filePath) {
 
 function terminateProcessTree(child) {
   const pid = child?.pid;
-  if (pid && process.platform === 'win32') {
+  if (pid && child?.spawnfile && process.platform === 'win32' && child.exitCode === null) {
     try {
       spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        timeout: 2000,
         windowsHide: true,
         stdio: 'ignore',
       });
@@ -565,25 +456,219 @@ function drainQueue() {
   }
 }
 
-function launchJobProcess(job) {
+function appendDeltaToTranscript(job, kind, itemId, delta) {
+  if (!delta) return;
+  let item = itemId
+    ? job.transcriptItems.find((x) => x.kind === kind && x.id === itemId)
+    : null;
+  if (!item) {
+    // Find latest running item of same kind if itemId wasn't emitted yet
+    for (let i = job.transcriptItems.length - 1; i >= 0; i--) {
+      if (job.transcriptItems[i].kind === kind && job.transcriptItems[i].status === 'running') {
+        item = job.transcriptItems[i];
+        break;
+      }
+    }
+  }
+  if (!item) {
+    if (kind === 'command') {
+      item = { id: itemId || null, kind: 'command', command: '', status: 'running', exit_code: null, output: '' };
+    } else if (kind === 'reasoning') {
+      item = { id: itemId || null, kind: 'reasoning', status: 'running', text: '' };
+    } else if (kind === 'plan') {
+      item = { id: itemId || null, kind: 'plan', status: 'running', explanation: '', text: '', steps: [] };
+    } else {
+      item = { id: itemId || null, kind: 'agent_message', status: 'running', text: '' };
+    }
+    pushRing(job.transcriptItems, item, MAX_TRANSCRIPT_ITEMS);
+  }
+
+  if (kind === 'command') {
+    item.output = `${item.output || ''}${delta}`.slice(-8000);
+  } else {
+    item.text = `${item.text || ''}${delta}`;
+    if (kind === 'agent_message') {
+      job.lastAgentMessage = item.text;
+    }
+  }
+}
+
+async function finalizeJob(
+  job,
+  { code = null, signal = null, err = null, stdoutRl = null, stderrRl = null, directLastMessage = '' } = {}
+) {
+  if (job.finalized) return;
+  job.finalized = true;
+  job.pendingApproval = null;
+
+  if (job.watchdogTimer) {
+    clearInterval(job.watchdogTimer);
+    job.watchdogTimer = null;
+  }
+
+  try {
+    stdoutRl?.close();
+  } catch {}
+  try {
+    stderrRl?.close();
+  } catch {}
+
+  let fileMessage = '';
+  if (job.outputFile) {
+    try {
+      if (fs.existsSync(job.outputFile)) {
+        fileMessage = fs.readFileSync(job.outputFile, 'utf8').trim();
+      }
+    } catch {
+      // ignore read failure
+    }
+    cleanupTempFile(job.outputFile);
+  }
+  cleanupTempFile(job.schemaFile);
+
+  if (directLastMessage) {
+    job.lastMessage = directLastMessage;
+  } else if (fileMessage) {
+    job.lastMessage = fileMessage;
+  } else if (job.lastAgentMessage) {
+    job.lastMessage = job.lastAgentMessage;
+  } else if (job.nonJsonStdout.length > 0) {
+    job.lastMessage = job.nonJsonStdout.join('\n');
+  } else {
+    job.lastMessage = '';
+  }
+
+  // Parse structured JSON output if --output-schema was requested
+  if (job.outputSchemaName && job.lastMessage) {
+    const parsed = parseStructuredOutput(job.lastMessage);
+    if (parsed.ok) {
+      job.structuredOutput = parsed.data;
+    }
+  }
+
+  // Collect objective command & file evidence
+  job.commandsSummary = summarizeCommands(job.transcriptItems);
+  if (job.sandbox !== 'read-only' || job.recordedFileChanges.length > 0 || job.liveDiff) {
+    const ev = collectGitEvidence(job.targetCwd, job.gitBaseline, job.recordedFileChanges);
+    job.changedFiles = ev.changed_files;
+    job.gitDiffStat = ev.git_diff_stat;
+  }
+
+  job.exitCode = code;
+  job.signal = signal;
+
+  if (job.timeoutReason) {
+    job.error = job.timeoutReason;
+  } else if (err) {
+    job.error = err.message || String(err);
+  }
+
+  const cliSucceeded = !job.cancelRequested && !job.timeoutReason && !err && code === 0;
+
+  // Optional deterministic post-run verification command (0 LLM tokens)
+  if (cliSucceeded && job.verifyCmd) {
+    pushTerminalLine(job, 'cmd', `[VERIFY] $ ${job.verifyCmd}`);
+    persistJob(job, { force: true });
+    try {
+      const vr = await runVerifyCommand(job.verifyCmd, job.targetCwd, {
+        timeoutSeconds: job.verifyTimeoutSeconds,
+      });
+      job.verifyResult = vr;
+      pushRing(
+        job.transcriptItems,
+        {
+          kind: 'verify',
+          command: vr.command,
+          passed: vr.passed,
+          exit_code: vr.exit_code,
+          timed_out: vr.timed_out,
+          elapsed_sec: vr.elapsed_sec,
+          output: [vr.stdout_tail, vr.stderr_tail].filter(Boolean).join('\n'),
+        },
+        MAX_TRANSCRIPT_ITEMS
+      );
+      pushTerminalLine(
+        job,
+        vr.passed ? 'done' : 'error',
+        `[VERIFY ${vr.passed ? 'PASS' : 'FAIL'}] exit=${vr.exit_code ?? 'timeout'} elapsed=${vr.elapsed_sec}s`
+      );
+      pushRing(
+        job.recentEvents,
+        `verify.${vr.passed ? 'passed' : 'failed'} (${vr.elapsed_sec}s): ${truncateText(vr.command, 120)}`,
+        MAX_RECENT_EVENTS
+      );
+    } catch (vErr) {
+      job.verifyResult = {
+        command: job.verifyCmd,
+        passed: false,
+        exit_code: null,
+        timed_out: false,
+        elapsed_sec: 0,
+        stdout_tail: '',
+        stderr_tail: vErr.message || String(vErr),
+      };
+    }
+  }
+
+  job.finishedAt = Date.now();
+
   if (job.cancelRequested) {
-    return;
+    job.status = 'cancelled';
+  } else if (cliSucceeded) {
+    job.status = 'completed';
+  } else {
+    job.status = 'failed';
+    if (!job.error && code !== null && code !== 0) {
+      job.error = `Codex exited with code ${code}`;
+    }
   }
 
-  activeRunningCount += 1;
-  job.status = 'running';
-  job.spawnedAt = Date.now();
-  job.lastActivityAt = job.spawnedAt;
+  const elapsedSec = Number(((job.finishedAt - job.startedAt) / 1000).toFixed(2));
+  pushTerminalLine(
+    job,
+    job.status === 'failed' ? 'error' : 'done',
+    `[FINISHED] status=${job.status} exit=${code ?? 'null'} elapsed=${elapsedSec}s`
+  );
 
-  if (job.sandbox !== 'read-only') {
-    job.gitBaseline = captureGitBaseline(job.targetCwd);
-  }
+  activeRunningCount = Math.max(0, activeRunningCount - 1);
+  persistJob(job, { force: true, sync: true });
+  pruneFinishedJobs();
+  job.resolveDone(job);
+  drainQueue();
+}
 
+function startWatchdog(job, onTimeout) {
+  if (job.maxDurationSeconds <= 0 && job.idleTimeoutSeconds <= 0) return;
+  job.watchdogTimer = setInterval(() => {
+    if (job.status !== 'running' || job.cancelRequested || job.timeoutReason) return;
+    const now = Date.now();
+    if (job.maxDurationSeconds > 0 && now - job.spawnedAt >= job.maxDurationSeconds * 1000) {
+      job.timeoutReason = `Job exceeded max_duration_seconds (${job.maxDurationSeconds}s)`;
+      pushTerminalLine(job, 'error', `[TIMEOUT] ${job.timeoutReason}`);
+      onTimeout();
+      return;
+    }
+    // Pause idle timeout while explicitly waiting for user approval in interactive mode
+    if (
+      !job.pendingApproval &&
+      job.idleTimeoutSeconds > 0 &&
+      now - job.lastActivityAt >= job.idleTimeoutSeconds * 1000
+    ) {
+      job.timeoutReason = `Job produced no output for idle_timeout_seconds (${job.idleTimeoutSeconds}s)`;
+      pushTerminalLine(job, 'error', `[IDLE TIMEOUT] ${job.timeoutReason}`);
+      onTimeout();
+    }
+  }, WATCHDOG_INTERVAL_MS);
+  job.watchdogTimer.unref?.();
+}
+
+function launchExecSubprocess(job) {
+  job.engine = 'exec';
   pushTerminalLine(job, 'cmd', `$ codex ${formatCliArgsPreview(job.args)}`);
   pushTerminalLine(
     job,
     'info',
-    `[GROUP] ${job.group} | [TASK] ${job.taskName} | [MODEL] ${job.model || 'default'} (${job.reasoningEffort || 'default'}) | [TARGET] ${job.targetCwd}`
+    `[ENGINE] exec | [GROUP] ${job.group} | [TASK] ${job.taskName} | [MODEL] ${job.model || 'default'} (${job.reasoningEffort || 'default'}) | [TARGET] ${job.targetCwd}`
   );
   persistJob(job, { force: true });
 
@@ -600,25 +685,7 @@ function launchJobProcess(job) {
   }
   child.stdin.end();
 
-  // Watchdog checking max_duration_seconds and idle_timeout_seconds
-  if (job.maxDurationSeconds > 0 || job.idleTimeoutSeconds > 0) {
-    job.watchdogTimer = setInterval(() => {
-      if (job.status !== 'running' || job.cancelRequested || job.timeoutReason) return;
-      const now = Date.now();
-      if (job.maxDurationSeconds > 0 && now - job.spawnedAt >= job.maxDurationSeconds * 1000) {
-        job.timeoutReason = `Job exceeded max_duration_seconds (${job.maxDurationSeconds}s)`;
-        pushTerminalLine(job, 'error', `[TIMEOUT] ${job.timeoutReason}`);
-        terminateProcessTree(job.child);
-        return;
-      }
-      if (job.idleTimeoutSeconds > 0 && now - job.lastActivityAt >= job.idleTimeoutSeconds * 1000) {
-        job.timeoutReason = `Job produced no output for idle_timeout_seconds (${job.idleTimeoutSeconds}s)`;
-        pushTerminalLine(job, 'error', `[IDLE TIMEOUT] ${job.timeoutReason}`);
-        terminateProcessTree(job.child);
-      }
-    }, WATCHDOG_INTERVAL_MS);
-    job.watchdogTimer.unref?.();
-  }
+  startWatchdog(job, () => terminateProcessTree(job.child));
 
   const stdoutRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   stdoutRl.on('line', (line) => {
@@ -673,160 +740,223 @@ function launchJobProcess(job) {
     }
   });
 
-  let finalized = false;
-  async function finalize({ code = null, signal = null, err = null }) {
-    if (finalized) return;
-    finalized = true;
-
-    if (job.watchdogTimer) {
-      clearInterval(job.watchdogTimer);
-      job.watchdogTimer = null;
-    }
-
-    try {
-      stdoutRl.close();
-    } catch {}
-    try {
-      stderrRl.close();
-    } catch {}
-
-    let fileMessage = '';
-    if (job.outputFile) {
-      try {
-        if (fs.existsSync(job.outputFile)) {
-          fileMessage = fs.readFileSync(job.outputFile, 'utf8').trim();
-        }
-      } catch {
-        // ignore read failure
-      }
-      cleanupTempFile(job.outputFile);
-    }
-    cleanupTempFile(job.schemaFile);
-
-    if (fileMessage) {
-      job.lastMessage = fileMessage;
-    } else if (job.lastAgentMessage) {
-      job.lastMessage = job.lastAgentMessage;
-    } else if (job.nonJsonStdout.length > 0) {
-      job.lastMessage = job.nonJsonStdout.join('\n');
-    } else {
-      job.lastMessage = '';
-    }
-
-    // Parse structured JSON output if --output-schema was requested
-    if (job.outputSchemaName && job.lastMessage) {
-      const parsed = parseStructuredOutput(job.lastMessage);
-      if (parsed.ok) {
-        job.structuredOutput = parsed.data;
-      }
-    }
-
-    // Collect objective command & file evidence
-    job.commandsSummary = summarizeCommands(job.transcriptItems);
-    if (job.sandbox !== 'read-only' || job.recordedFileChanges.length > 0) {
-      const ev = collectGitEvidence(job.targetCwd, job.gitBaseline, job.recordedFileChanges);
-      job.changedFiles = ev.changed_files;
-      job.gitDiffStat = ev.git_diff_stat;
-    }
-
-    job.exitCode = code;
-    job.signal = signal;
-
-    if (job.timeoutReason) {
-      job.error = job.timeoutReason;
-    } else if (err) {
-      job.error = err.message || String(err);
-    }
-
-    const cliSucceeded = !job.cancelRequested && !job.timeoutReason && !err && code === 0;
-
-    // Optional deterministic post-run verification command (0 LLM tokens)
-    if (cliSucceeded && job.verifyCmd) {
-      pushTerminalLine(job, 'cmd', `[VERIFY] $ ${job.verifyCmd}`);
-      persistJob(job, { force: true });
-      try {
-        const vr = await runVerifyCommand(job.verifyCmd, job.targetCwd, {
-          timeoutSeconds: job.verifyTimeoutSeconds,
-        });
-        job.verifyResult = vr;
-        pushRing(
-          job.transcriptItems,
-          {
-            kind: 'verify',
-            command: vr.command,
-            passed: vr.passed,
-            exit_code: vr.exit_code,
-            timed_out: vr.timed_out,
-            elapsed_sec: vr.elapsed_sec,
-            output: [vr.stdout_tail, vr.stderr_tail].filter(Boolean).join('\n'),
-          },
-          MAX_TRANSCRIPT_ITEMS
-        );
-        pushTerminalLine(
-          job,
-          vr.passed ? 'done' : 'error',
-          `[VERIFY ${vr.passed ? 'PASS' : 'FAIL'}] exit=${vr.exit_code ?? 'timeout'} elapsed=${vr.elapsed_sec}s`
-        );
-        pushRing(
-          job.recentEvents,
-          `verify.${vr.passed ? 'passed' : 'failed'} (${vr.elapsed_sec}s): ${truncateText(vr.command, 120)}`,
-          MAX_RECENT_EVENTS
-        );
-      } catch (vErr) {
-        job.verifyResult = {
-          command: job.verifyCmd,
-          passed: false,
-          exit_code: null,
-          timed_out: false,
-          elapsed_sec: 0,
-          stdout_tail: '',
-          stderr_tail: vErr.message || String(vErr),
-        };
-      }
-    }
-
-    job.finishedAt = Date.now();
-
-    if (job.cancelRequested) {
-      job.status = 'cancelled';
-    } else if (cliSucceeded) {
-      job.status = 'completed';
-    } else {
-      job.status = 'failed';
-      if (!job.error && code !== null && code !== 0) {
-        job.error = `Codex exited with code ${code}`;
-      }
-    }
-
-    const elapsedSec = Number(((job.finishedAt - job.startedAt) / 1000).toFixed(2));
-    pushTerminalLine(
-      job,
-      job.status === 'failed' ? 'error' : 'done',
-      `[FINISHED] status=${job.status} exit=${code ?? 'null'} elapsed=${elapsedSec}s`
-    );
-
-    activeRunningCount = Math.max(0, activeRunningCount - 1);
-    persistJob(job, { force: true, sync: true });
-    pruneFinishedJobs();
-    job.resolveDone(job);
-    drainQueue();
-  }
-
   child.on('error', (err) => {
-    finalize({ code: null, signal: null, err });
+    finalizeJob(job, { code: null, signal: null, err, stdoutRl, stderrRl });
   });
 
   child.on('close', (code, signal) => {
-    finalize({ code, signal, err: null });
+    finalizeJob(job, { code, signal, err: null, stdoutRl, stderrRl });
   });
+}
+
+function launchAppServerTurn(job) {
+  job.engine = 'app-server';
+  pushTerminalLine(job, 'cmd', `$ codex app-server (${job.kind})`);
+  pushTerminalLine(
+    job,
+    'info',
+    `[ENGINE] app-server | [GROUP] ${job.group} | [TASK] ${job.taskName} | [MODEL] ${job.model || 'default'} (${job.reasoningEffort || 'default'}) | [TARGET] ${job.targetCwd}`
+  );
+  persistJob(job, { force: true });
+
+  let turnStartedOnServer = false;
+  let lastDeltaPersistAt = 0;
+
+  startWatchdog(job, () => {
+    if (job.sessionId && job.turnId) {
+      defaultEngineRouter.appServer.interruptTurn(job.sessionId, job.turnId).catch(() => {});
+    }
+    finalizeJob(job, { code: 1, err: new Error(job.timeoutReason || 'Timeout') });
+  });
+
+  defaultEngineRouter.appServer
+    .runJobTurn(job, job.engineSpec, {
+      onThreadStarted: (threadId) => {
+        job.sessionId = threadId;
+        job.lastActivityAt = Date.now();
+        pushTerminalLine(job, 'session', `[SESSION] thread_id=${threadId}`);
+        pushRing(job.recentEvents, `thread.started (${threadId})`, MAX_RECENT_EVENTS);
+        persistJob(job, { force: true });
+      },
+      onTurnStarted: (turnId) => {
+        turnStartedOnServer = true;
+        if (job.turnId === turnId) return;
+        job.turnId = turnId;
+        job.lastActivityAt = Date.now();
+        pushTerminalLine(job, 'info', `[TURN] started (${turnId})`);
+        pushRing(job.recentEvents, 'turn.started', MAX_RECENT_EVENTS);
+        persistJob(job, { force: true });
+      },
+      onMcpStartupStatus: (st) => {
+        job.lastActivityAt = Date.now();
+        if (st.status === 'failed' || st.status === 'ready') {
+          const dur = st.durationMs ? ` (${st.durationMs}ms)` : '';
+          pushTerminalLine(
+            job,
+            st.status === 'failed' ? 'stderr' : 'info',
+            `[MCP ${st.status.toUpperCase()}] ${st.name}${dur}${st.error ? `: ${truncateText(st.error, 120)}` : ''}`
+          );
+          persistJob(job);
+        }
+      },
+      onItemEvent: (phase, rawItem) => {
+        job.lastActivityAt = Date.now();
+        const eventObj = { type: phase === 'started' ? 'item.started' : 'item.completed', item: rawItem };
+        if (phase === 'completed' && (rawItem?.type === 'agentMessage' || rawItem?.type === 'agent_message')) {
+          if (rawItem.text) job.lastAgentMessage = rawItem.text;
+        }
+        const summary = summarizeJsonEvent(eventObj);
+        if (summary) pushRing(job.recentEvents, summary, MAX_RECENT_EVENTS);
+        appendJsonTerminalLines(job, eventObj);
+        appendJsonTranscriptItem(job, eventObj);
+        persistJob(job, { force: phase === 'completed' });
+      },
+      onDelta: (kind, itemId, delta) => {
+        job.lastActivityAt = Date.now();
+        appendDeltaToTranscript(job, kind, itemId, delta);
+        const now = Date.now();
+        if (now - lastDeltaPersistAt >= 150) {
+          lastDeltaPersistAt = now;
+          persistJob(job);
+        } else {
+          job.revision = (job.revision || 0) + 1;
+        }
+      },
+      onPlanUpdated: (planPayload) => {
+        job.lastActivityAt = Date.now();
+        const norm = normalizeCodexItem({ type: 'plan', id: `plan_${job.turnId || 'live'}`, ...planPayload }, { phase: 'completed' });
+        if (norm) {
+          upsertTranscriptItem(job, norm);
+          persistJob(job);
+        }
+      },
+      onLiveDiff: (diffText) => {
+        job.lastActivityAt = Date.now();
+        job.liveDiff = String(diffText || '').slice(0, 48_000);
+        persistJob(job);
+      },
+      onTokenUsage: (usage, contextUsage) => {
+        job.lastActivityAt = Date.now();
+        job.usage = usage;
+        if (contextUsage) job.contextUsage = contextUsage;
+        persistJob(job);
+      },
+      onApprovalRequired: (ap) => {
+        job.lastActivityAt = Date.now();
+        job.pendingApproval = ap;
+        pushTerminalLine(job, 'info', `[APPROVAL] waiting (${ap.kind}): ${ap.command || ap.reason || ''}`);
+        persistJob(job, { force: true });
+      },
+      onApprovalCleared: (_reqId, decision) => {
+        job.lastActivityAt = Date.now();
+        job.pendingApproval = null;
+        pushTerminalLine(job, 'info', `[APPROVAL] resolved: ${decision}`);
+        persistJob(job, { force: true });
+      },
+      onErrorEvent: (errMsg) => {
+        job.lastActivityAt = Date.now();
+        pushTerminalLine(job, 'error', `[ERROR] ${errMsg}`);
+        pushRing(job.transcriptItems, { kind: 'error', text: errMsg }, MAX_TRANSCRIPT_ITEMS);
+        persistJob(job);
+      },
+    })
+    .then((result) => {
+      const u = job.usage || {};
+      pushTerminalLine(
+        job,
+        'done',
+        `[DONE] tokens: in=${u.input_tokens ?? 0} cached=${u.cached_input_tokens ?? 0} out=${u.output_tokens ?? 0} reasoning=${u.reasoning_output_tokens ?? 0}`
+      );
+      pushRing(job.transcriptItems, { kind: 'turn_done', usage: job.usage }, MAX_TRANSCRIPT_ITEMS);
+      const failed = result?.status === 'failed' || Boolean(result?.error);
+      finalizeJob(job, {
+        code: failed ? 1 : 0,
+        err: failed ? new Error(result?.error || `app-server turn ${result?.status}`) : null,
+        directLastMessage: result?.lastMessage || job.lastAgentMessage || '',
+      });
+    })
+    .catch((err) => {
+      // Zero-breakage automatic fallback to ExecEngine if app-server failed before turn began!
+      if (!turnStartedOnServer && !job.cancelRequested && !job.finalized) {
+        if (job.watchdogTimer) {
+          clearInterval(job.watchdogTimer);
+          job.watchdogTimer = null;
+        }
+        const reason = err?.message || String(err);
+        defaultEngineRouter.fallbackReason = `app-server pre-turn fallback: ${reason.slice(0, 180)}`;
+        pushTerminalLine(job, 'info', `[ENGINE FALLBACK] app-server unavailable (${reason.slice(0, 160)}); switching to exec engine`);
+        launchExecSubprocess(job);
+        return;
+      }
+      finalizeJob(job, { code: 1, err });
+    });
+}
+
+function launchJobProcess(job) {
+  if (job.cancelRequested) {
+    return;
+  }
+
+  activeRunningCount += 1;
+  job.status = 'running';
+  job.spawnedAt = Date.now();
+  job.lastActivityAt = job.spawnedAt;
+
+  if (job.sandbox !== 'read-only') {
+    job.gitBaseline = captureGitBaseline(job.targetCwd);
+  }
+
+  defaultEngineRouter
+    .selectEngine(job.engineSpec || { kind: job.kind })
+    .then(({ engine }) => {
+      if (job.cancelRequested) {
+        finalizeJob(job, { code: null });
+        return;
+      }
+      if (engine === 'app-server') {
+        launchAppServerTurn(job);
+      } else {
+        launchExecSubprocess(job);
+      }
+    })
+    .catch(() => {
+      if (!job.cancelRequested) {
+        launchExecSubprocess(job);
+      }
+    });
+}
+
+function appendCommonCliExtras(args, params, modelCfg, { allowProfile = false } = {}) {
+  if (modelCfg?.cliServiceTierArg) {
+    args.push('-c', `service_tier="${modelCfg.cliServiceTierArg}"`);
+  }
+  if (allowProfile && typeof params?.profile === 'string' && params.profile.trim()) {
+    args.push('-p', params.profile.trim());
+  }
+  if (Array.isArray(params?.enable_features)) {
+    for (const feat of params.enable_features) {
+      const f = String(feat || '').trim();
+      if (f) args.push('--enable', f);
+    }
+  }
+  if (Array.isArray(params?.disable_features)) {
+    for (const feat of params.disable_features) {
+      const f = String(feat || '').trim();
+      if (f) args.push('--disable', f);
+    }
+  }
 }
 
 function createJob({
   kind,
+  engine = 'exec',
+  engineSpec = null,
+  approvalPolicy = 'never',
   group,
   taskName,
   model,
   reasoningEffort,
+  serviceTier = 'default',
   preset,
   sandbox,
   args,
@@ -857,10 +987,16 @@ function createJob({
   const job = {
     id: jobId,
     kind,
+    engine,
+    engineSpec,
+    approvalPolicy,
+    finalized: false,
+    revision: 1,
     group: group || '默认任务组',
     taskName: taskName || jobId,
     model: model || null,
     reasoningEffort: reasoningEffort || null,
+    serviceTier: serviceTier || 'default',
     preset: preset || null,
     sandbox: sandbox || null,
     cwd: spawnCwd,
@@ -881,6 +1017,7 @@ function createJob({
     idleTimeoutSeconds,
     status: 'queued',
     sessionId: null,
+    turnId: null,
     startedAt: Date.now(),
     spawnedAt: null,
     lastActivityAt: Date.now(),
@@ -894,12 +1031,15 @@ function createJob({
     recordedFileChanges: [],
     changedFiles: [],
     gitDiffStat: '',
+    liveDiff: '',
     commandsSummary: [],
     verifyResult: null,
     structuredOutput: null,
     lastAgentMessage: '',
     lastMessage: '',
     usage: null,
+    contextUsage: null,
+    pendingApproval: null,
     recentEvents: [],
     nonJsonStdout: [],
     stderrTail: [],
@@ -1001,6 +1141,7 @@ export async function startExec(params = {}) {
   const modelCfg = resolveEffectiveModelConfig({
     model: params.model,
     reasoning_effort: params.reasoning_effort,
+    service_tier: params.service_tier,
     preset: params.preset,
   });
 
@@ -1032,6 +1173,7 @@ export async function startExec(params = {}) {
   if (modelCfg.cliEffortArg) {
     args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
   }
+  appendCommonCliExtras(args, params, modelCfg, { allowProfile: true });
   if (schemaFile) {
     args.push('--output-schema', schemaFile);
   }
@@ -1095,12 +1237,37 @@ export async function startExec(params = {}) {
     (typeof params.context_pack?.verify_cmd === 'string' && params.context_pack.verify_cmd.trim()) ||
     null;
 
+  const resolvedImages = Array.isArray(params.images)
+    ? params.images.map((img) => path.resolve(validateNonEmptyString(img, 'images item')))
+    : [];
+
   const job = createJob({
     kind: 'exec',
+    approvalPolicy,
+    engineSpec: {
+      kind: 'exec',
+      spawnCwd,
+      sandbox,
+      approvalPolicy,
+      cliModelArg: modelCfg.cliModelArg,
+      cliEffortArg: modelCfg.cliEffortArg,
+      cliServiceTierArg: modelCfg.cliServiceTierArg,
+      ephemeral: params.ephemeral === true,
+      worktree,
+      profile: typeof params.profile === 'string' && params.profile.trim() ? params.profile.trim() : null,
+      enableFeatures: params.enable_features || [],
+      disableFeatures: params.disable_features || [],
+      extraWritableDirs: Array.from(extraDirs.values()),
+      images: resolvedImages,
+      stdinText: stdinPrompt,
+      prompt,
+      outputSchemaObject: resolvedSchema?.schema || null,
+    },
     group,
     taskName,
     model: modelCfg.effectiveModel,
     reasoningEffort: modelCfg.effectiveReasoningEffort,
+    serviceTier: modelCfg.effectiveServiceTier,
     preset: modelCfg.presetUsed,
     sandbox,
     args,
@@ -1182,6 +1349,7 @@ export async function startResume(params = {}) {
   const modelCfg = resolveEffectiveModelConfig({
     model: params.model,
     reasoning_effort: params.reasoning_effort,
+    service_tier: params.service_tier,
     preset: params.preset,
   });
 
@@ -1211,6 +1379,7 @@ export async function startResume(params = {}) {
   if (modelCfg.cliEffortArg) {
     args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
   }
+  appendCommonCliExtras(args, params, modelCfg, { allowProfile: false });
   if (schemaFile) {
     args.push('--output-schema', schemaFile);
   }
@@ -1245,12 +1414,36 @@ export async function startResume(params = {}) {
     stdinPrompt = `[Target Working Directory: ${targetCwd}]\n\n${prompt}`;
   }
 
+  const resolvedImages = Array.isArray(params.images)
+    ? params.images.map((img) => path.resolve(validateNonEmptyString(img, 'images item')))
+    : [];
+
   const job = createJob({
     kind: 'resume',
+    approvalPolicy,
+    engineSpec: {
+      kind: 'resume',
+      parentSessionId: sessionId,
+      spawnCwd,
+      sandbox: prior?.sandbox || 'workspace-write',
+      approvalPolicy,
+      cliModelArg: modelCfg.cliModelArg,
+      cliEffortArg: modelCfg.cliEffortArg,
+      cliServiceTierArg: modelCfg.cliServiceTierArg,
+      ephemeral: params.ephemeral === true,
+      worktree,
+      enableFeatures: params.enable_features || [],
+      disableFeatures: params.disable_features || [],
+      images: resolvedImages,
+      stdinText: stdinPrompt,
+      prompt,
+      outputSchemaObject: resolvedSchema?.schema || null,
+    },
     group,
     taskName,
     model: modelCfg.effectiveModel,
     reasoningEffort: modelCfg.effectiveReasoningEffort,
+    serviceTier: modelCfg.effectiveServiceTier,
     preset: modelCfg.presetUsed,
     sandbox: prior?.sandbox || 'workspace-write',
     args,
@@ -1323,6 +1516,7 @@ export async function startFork(params = {}) {
   const modelCfg = resolveEffectiveModelConfig({
     model: params.model,
     reasoning_effort: params.reasoning_effort,
+    service_tier: params.service_tier,
     preset: params.preset,
   });
 
@@ -1353,6 +1547,7 @@ export async function startFork(params = {}) {
   if (modelCfg.cliEffortArg) {
     args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
   }
+  appendCommonCliExtras(args, params, modelCfg, { allowProfile: false });
   if (schemaFile) {
     args.push('--output-schema', schemaFile);
   }
@@ -1390,12 +1585,36 @@ export async function startFork(params = {}) {
     (typeof params.context_pack?.verify_cmd === 'string' && params.context_pack.verify_cmd.trim()) ||
     null;
 
+  const resolvedImages = Array.isArray(params.images)
+    ? params.images.map((img) => path.resolve(validateNonEmptyString(img, 'images item')))
+    : [];
+
   const job = createJob({
     kind: 'fork',
+    approvalPolicy,
+    engineSpec: {
+      kind: 'fork',
+      parentSessionId: sessionId,
+      spawnCwd,
+      sandbox,
+      approvalPolicy,
+      cliModelArg: modelCfg.cliModelArg,
+      cliEffortArg: modelCfg.cliEffortArg,
+      cliServiceTierArg: modelCfg.cliServiceTierArg,
+      ephemeral: params.ephemeral === true,
+      worktree,
+      enableFeatures: params.enable_features || [],
+      disableFeatures: params.disable_features || [],
+      images: resolvedImages,
+      stdinText: promptParts.join('\n\n'),
+      prompt,
+      outputSchemaObject: resolvedSchema?.schema || null,
+    },
     group,
     taskName,
     model: modelCfg.effectiveModel,
     reasoningEffort: modelCfg.effectiveReasoningEffort,
+    serviceTier: modelCfg.effectiveServiceTier,
     preset: modelCfg.presetUsed,
     sandbox,
     args,
@@ -1437,6 +1656,7 @@ export async function startReview(params = {}) {
   const modelCfg = resolveEffectiveModelConfig({
     model: params.model,
     reasoning_effort: params.reasoning_effort,
+    service_tier: params.service_tier,
     preset: params.preset,
   });
 
@@ -1464,6 +1684,7 @@ export async function startReview(params = {}) {
   if (modelCfg.cliEffortArg) {
     args.push('-c', `model_reasoning_effort="${modelCfg.cliEffortArg}"`);
   }
+  appendCommonCliExtras(args, params, modelCfg, { allowProfile: false });
   if (schemaFile) {
     args.push('--output-schema', schemaFile);
   }
@@ -1496,12 +1717,43 @@ export async function startReview(params = {}) {
     args.push('-');
   }
 
+  let reviewTarget = { type: 'uncommittedChanges' };
+  if (params.base) {
+    reviewTarget = { type: 'baseBranch', branch: String(params.base) };
+  } else if (params.commit) {
+    reviewTarget = {
+      type: 'commit',
+      sha: String(params.commit),
+      ...(params.title ? { title: String(params.title) } : {}),
+    };
+  } else if (hasPrompt && !hasTargetFlag) {
+    reviewTarget = { type: 'custom', instructions: params.prompt };
+  }
+
   const job = createJob({
     kind: 'review',
+    approvalPolicy: 'never',
+    engineSpec: {
+      kind: 'review',
+      spawnCwd: targetCwd,
+      sandbox: 'read-only',
+      approvalPolicy: 'never',
+      cliModelArg: modelCfg.cliModelArg,
+      cliEffortArg: modelCfg.cliEffortArg,
+      cliServiceTierArg: modelCfg.cliServiceTierArg,
+      ephemeral: params.ephemeral === true,
+      worktree: params.worktree === true,
+      enableFeatures: params.enable_features || [],
+      disableFeatures: params.disable_features || [],
+      hasCombinedReviewTargetAndPrompt: Boolean(hasTargetFlag && hasPrompt),
+      reviewTarget,
+      outputSchemaObject: resolvedSchema?.schema || null,
+    },
     group,
     taskName,
     model: modelCfg.effectiveModel,
     reasoningEffort: modelCfg.effectiveReasoningEffort,
+    serviceTier: modelCfg.effectiveServiceTier,
     preset: modelCfg.presetUsed,
     sandbox: 'read-only',
     args,
@@ -1557,6 +1809,35 @@ export async function steerJob(params = {}) {
         ? `Job "${jobId}" has not reported a session_id yet (still initializing or failed early).`
         : 'Provide either job_id or session_id to steer.'
     );
+  }
+
+  // Native millisecond mid-turn steering when running on AppServerEngine!
+  if (liveJob && liveJob.engine === 'app-server' && liveJob.status === 'running' && liveJob.turnId) {
+    try {
+      await defaultEngineRouter.appServer.steerTurn(sessionId, liveJob.turnId, message);
+      pushTerminalLine(liveJob, 'info', `[STEER] ${message}`);
+      pushRing(liveJob.recentEvents, `steer: ${truncateText(message, 180)}`, MAX_RECENT_EVENTS);
+      pushRing(liveJob.transcriptItems, { kind: 'steer', text: message }, MAX_TRANSCRIPT_ITEMS);
+      persistJob(liveJob, { force: true });
+      return {
+        ok: true,
+        queued: true,
+        engine: 'app-server',
+        job_id: liveJob.id,
+        session_id: sessionId,
+        turn_id: liveJob.turnId,
+        output: 'Steered active app-server turn immediately.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        queued: false,
+        engine: 'app-server',
+        job_id: liveJob.id,
+        session_id: sessionId,
+        error: err?.message || String(err),
+      };
+    }
   }
 
   const { path: codexBin } = resolveCodexBinary();
@@ -1806,6 +2087,17 @@ function terminateSingleJob(job) {
     clearInterval(job.watchdogTimer);
     job.watchdogTimer = null;
   }
+  if (job.engine === 'app-server' && job.sessionId && job.turnId) {
+    defaultEngineRouter.appServer
+      .interruptTurn(job.sessionId, job.turnId)
+      .catch(() => {})
+      .finally(() => {
+        if (!job.finalized) {
+          finalizeJob(job, { code: null });
+        }
+      });
+    return;
+  }
   terminateProcessTree(job.child);
 }
 
@@ -1881,7 +2173,56 @@ export function shutdownAllJobs() {
   }
   pendingQueue.length = 0;
   activeRunningCount = 0;
+  defaultEngineRouter.shutdown();
   flushPendingLedgerWritesSync();
+}
+
+export function getEngineStatus() {
+  return defaultEngineRouter.getStatus();
+}
+
+export async function probeEngine({ force = false } = {}) {
+  return defaultEngineRouter.probe({ force });
+}
+
+export function respondToJobApproval(params = {}) {
+  const jobId = typeof params.job_id === 'string' ? params.job_id.trim() : '';
+  const requestId = validateNonEmptyString(params.request_id, 'request_id').trim();
+  return defaultEngineRouter.appServer.respondToApproval(jobId || null, requestId, {
+    decision: params.decision || 'decline',
+    answers: params.answers || null,
+  });
+}
+
+export async function listNativeCodexThreads(params = {}) {
+  const status = await defaultEngineRouter.probe();
+  if (status.active !== 'app-server') {
+    return {
+      supported: false,
+      engine: status.active,
+      reason: status.fallbackReason || 'Native thread browsing requires app-server engine.',
+      threads: [],
+    };
+  }
+  const threads = await defaultEngineRouter.appServer.listNativeThreads({
+    limit: params.limit,
+    searchTerm: params.search_term || params.searchTerm || null,
+    cwd: params.cwd || null,
+  });
+  return {
+    supported: true,
+    engine: 'app-server',
+    threads,
+  };
+}
+
+export async function readNativeCodexThread(params = {}) {
+  const threadId = validateNonEmptyString(params.thread_id, 'thread_id').trim();
+  const status = await defaultEngineRouter.probe();
+  if (status.active !== 'app-server') {
+    throw new Error('Native thread inspection requires app-server engine.');
+  }
+  return defaultEngineRouter.appServer.readNativeThread(threadId);
 }
 
 export function listJobsSummary() {
@@ -1894,6 +2235,128 @@ export function getLiveJobDetail(jobId) {
     return buildLedgerRecord(live);
   }
   return loadJobDetail(jobId);
+}
+
+/**
+ * Retrieve unified diff for a job (prefers captured live/item diff, falls back to current git diff).
+ */
+export function getJobDiff(jobId) {
+  const live = jobs.get(jobId);
+  const detail = live ? buildLedgerRecord(live) : loadJobDetail(jobId);
+  if (!detail) {
+    throw new Error(`Unknown job_id: ${jobId}`);
+  }
+
+  const captured = live?.liveDiff || '';
+  if (captured.trim()) {
+    return {
+      job_id: jobId,
+      cwd: detail.target_cwd || detail.cwd,
+      changed_files: detail.changed_files || [],
+      git_diff_stat: detail.git_diff_stat || '',
+      diff: captured,
+      truncated: captured.length >= 48_000,
+      source: 'live',
+    };
+  }
+
+  const itemDiffs = (detail.transcript_items || [])
+    .filter((it) => it && it.kind === 'file_change' && it.diff)
+    .map((it) => it.diff)
+    .join('\n')
+    .trim();
+  if (itemDiffs) {
+    return {
+      job_id: jobId,
+      cwd: detail.target_cwd || detail.cwd,
+      changed_files: detail.changed_files || [],
+      git_diff_stat: detail.git_diff_stat || '',
+      diff: itemDiffs.slice(0, 48_000),
+      truncated: itemDiffs.length > 48_000,
+      source: 'transcript',
+    };
+  }
+
+  const gitRes = collectGitUnifiedDiff(detail.target_cwd || detail.cwd, {
+    files: detail.changed_files || [],
+  });
+  return {
+    job_id: jobId,
+    cwd: detail.target_cwd || detail.cwd,
+    changed_files: detail.changed_files || [],
+    git_diff_stat: detail.git_diff_stat || '',
+    diff: gitRes.diff,
+    truncated: gitRes.truncated,
+    source: gitRes.is_git ? 'git' : 'none',
+  };
+}
+
+const MIME_BY_IMAGE_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+};
+
+function isPathInsideDir(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  try {
+    const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safely read a local image file as a base64 data URI for the sandboxed MCP App iframe.
+ * Strictly restricted to image extensions <= 2 MiB inside job cwd, anchorDir, CODEX_HOME, or Pictures.
+ */
+export function readLocalImageForApp(rawPath, jobId = null) {
+  const input = validateNonEmptyString(rawPath, 'path').trim();
+  const detail = jobId ? getLiveJobDetail(jobId) : null;
+  const baseCwd = detail?.target_cwd || detail?.cwd || process.cwd();
+  const resolved = path.isAbsolute(input) ? path.resolve(input) : path.resolve(baseCwd, input);
+
+  const ext = path.extname(resolved).toLowerCase();
+  const mime = MIME_BY_IMAGE_EXT[ext];
+  if (!mime) {
+    throw new Error(`Unsupported image extension: ${ext || '(none)'}`);
+  }
+
+  const allowedRoots = [
+    detail?.target_cwd,
+    detail?.cwd,
+    getAnchorDir(),
+    process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
+    path.join(os.homedir(), 'Pictures'),
+  ].filter(Boolean);
+
+  if (!allowedRoots.some((root) => isPathInsideDir(resolved, root))) {
+    throw new Error('Image path is outside allowed workspace/Codex directories.');
+  }
+
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`Image file not found: ${resolved}`);
+  }
+  const stat = fs.statSync(resolved);
+  if (!stat.isFile()) {
+    throw new Error('Image path is not a file.');
+  }
+  const MAX_BYTES = 2 * 1024 * 1024;
+  if (stat.size > MAX_BYTES) {
+    throw new Error(`Image exceeds 2 MiB preview limit (${stat.size} bytes).`);
+  }
+
+  const buf = fs.readFileSync(resolved);
+  return {
+    path: resolved,
+    mime,
+    size_bytes: stat.size,
+    data_uri: `data:${mime};base64,${buf.toString('base64')}`,
+  };
 }
 
 export function getOverviewData(dashboardUrl = null) {
@@ -1924,6 +2387,8 @@ export function getOverviewData(dashboardUrl = null) {
 
   return {
     codex: getCodexInfo(),
+    engine: getEngineStatus(),
+    ecosystem: getCodexEcosystemSummary(),
     anchorDir: getAnchorDir(),
     dashboardUrl,
     maxConcurrency: getMaxConcurrency(),

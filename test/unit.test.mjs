@@ -32,6 +32,12 @@ import {
   markStaleRunningWorkbooksInterrupted,
   parseReviewVerdict,
 } from '../src/workbook-engine.mjs';
+import { renderDiffHtml, renderMarkdown } from '../src/app/renderer.js';
+import { normalizeCodexItem } from '../src/event-normalizer.mjs';
+import { AppServerEngine } from '../src/engines/app-server-engine.mjs';
+import { EngineRouter } from '../src/engines/engine-router.mjs';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 
 const tempParent = process.env.CODEX_TEMP_DIR || os.tmpdir();
 fs.mkdirSync(tempParent, { recursive: true });
@@ -162,7 +168,7 @@ test('routing initializes on disk, merges partial updates and resets default fie
     presets: { fast: { model: ' custom ' } },
   });
   assert.deepEqual(patch, {
-    defaultModel: 'route', defaultReasoningEffort: 'high',
+    defaultModel: 'route', defaultReasoningEffort: 'high', defaultServiceTier: null,
     presets: { ...defaults.presets, fast: { ...defaults.presets.fast, model: 'custom' } },
   });
   assert.deepEqual(getRoutingSettings(), patch);
@@ -180,10 +186,10 @@ test('invalid routing updates leave the persisted settings intact', () => {
 });
 
 test('model and effort independently resolve explicit, preset, routing and config precedence', () => {
-  function check(input, model, effort, cliModel, cliEffort, preset = null) {
+  function check(input, model, effort, cliModel, cliEffort, preset = null, tier = 'default', cliTier = null) {
     assert.deepEqual(resolveEffectiveModelConfig(input), {
-      effectiveModel: model, effectiveReasoningEffort: effort,
-      cliModelArg: cliModel, cliEffortArg: cliEffort, presetUsed: preset,
+      effectiveModel: model, effectiveReasoningEffort: effort, effectiveServiceTier: tier,
+      cliModelArg: cliModel, cliEffortArg: cliEffort, cliServiceTierArg: cliTier, presetUsed: preset,
     });
   }
   check({}, 'default', 'default', null, null);
@@ -844,4 +850,272 @@ test('workbook v3 dynamically resolves default implement/review models from rout
   assert.equal(summary.status, 'completed');
   assert.equal(calls[0].params.model, 'custom-impl-model');
   assert.equal(calls[1].params.model, 'custom-review-model');
+});
+
+// --- v4.0 Renderer, Normalizer, AppServerEngine & Dual-Engine Fallback Tests ---
+
+test('v4 renderer renders KaTeX math, GFM tables with |x|, nested fences, diff, cards, and blocks XSS', () => {
+  const md = [
+    'Inline $E=mc^2$, single $$x$$, parens \\(a\\), price $100 and $200, code `$HOME`.',
+    '',
+    '$$',
+    '\\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}',
+    '$$',
+    '',
+    '| Expr | Desc |',
+    '| --- | --- |',
+    '| $|x| \\le 1$ | Ball |',
+    '',
+    '- [x] Task done',
+    '  - Nested item',
+    '',
+    '````markdown',
+    '```js',
+    'const z = 42;',
+    '```',
+    '````',
+    '',
+    '<script>alert(1)</script><img src=x onerror=alert(2)>',
+  ].join('\n');
+
+  const html = renderMarkdown(md, { baseCwd: anchor });
+  assert.ok(html.includes('class="katex"'));
+  assert.ok(html.includes('class="math-display"'));
+  assert.ok(html.includes('$100 and $200'));
+  assert.ok(html.includes('$HOME'));
+  assert.ok(html.includes('<div class="table-wrap">') && html.includes('Ball'));
+  assert.ok(html.includes('type="checkbox"'));
+  assert.ok(html.includes('const z = 42;'));
+  assert.ok(!html.includes('<script>') && !html.includes('onerror='));
+
+  const diffHtml = renderDiffHtml('--- a/foo.js\n+++ b/foo.js\n@@ -1 +1 @@\n-old\n+new', { baseCwd: anchor });
+  assert.ok(diffHtml.includes('diff-add') && diffHtml.includes('diff-del') && diffHtml.includes('diff-hunk'));
+
+  const reviewHtml = renderMarkdown(
+    JSON.stringify({
+      verdict: 'REWORK',
+      summary: 'Found $\\mathcal{O}(n^2)$ bottleneck.',
+      blocking_issues: [{ severity: 'P0', title: 'Race', file: 'src/server.mjs', line: 12, description: 'Data race' }],
+    }),
+    { baseCwd: anchor }
+  );
+  assert.ok(reviewHtml.includes('structured-card'));
+  assert.ok(reviewHtml.includes('sev-p0'));
+  assert.ok(reviewHtml.includes('data-file-uri='));
+  assert.ok(reviewHtml.includes('class="katex"'));
+});
+
+test('v4 event normalizer unifies snake_case exec and camelCase app-server Codex items', () => {
+  const mcp = normalizeCodexItem({
+    type: 'mcpToolCall',
+    id: 'm1',
+    server: 'node_repl',
+    tool: 'eval',
+    arguments: { code: '1+1' },
+    result: '2',
+    durationMs: 120,
+  });
+  assert.equal(mcp.kind, 'mcp_tool_call');
+  assert.equal(mcp.server, 'node_repl');
+  assert.equal(mcp.tool, 'eval');
+  assert.equal(mcp.elapsed_ms, 120);
+
+  const search = normalizeCodexItem({
+    type: 'web_search',
+    query: 'KaTeX CSP',
+    sources: [{ title: 'Docs', url: 'https://katex.org' }],
+  });
+  assert.equal(search.kind, 'web_search');
+  assert.equal(search.sources.length, 1);
+
+  const plan = normalizeCodexItem({
+    type: 'plan',
+    explanation: '2 steps',
+    plan: [{ step: 'A', status: 'completed' }, { step: 'B', status: 'inProgress' }],
+  });
+  assert.equal(plan.kind, 'plan');
+  assert.deepEqual(plan.steps, [
+    { step: 'A', status: 'completed' },
+    { step: 'B', status: 'in_progress' },
+  ]);
+
+  const img = normalizeCodexItem({ type: 'imageGeneration', path: 'out.png', prompt: 'cat' });
+  assert.equal(img.kind, 'image');
+  assert.equal(img.mode, 'generate');
+
+  const compact = normalizeCodexItem({ type: 'contextCompaction' });
+  assert.equal(compact.kind, 'compaction');
+});
+
+function createMockAppServerChild(handler) {
+  const child = new EventEmitter();
+  child.pid = 99999;
+  child.killed = false;
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => {
+    if (child.killed) return;
+    child.killed = true;
+    queueMicrotask(() => child.emit('close', 0, null));
+  };
+
+  let buf = '';
+  child.stdin.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      handler(msg, (out) => child.stdout.write(`${JSON.stringify(out)}\n`), child);
+    }
+  });
+  return child;
+}
+
+test('v4 AppServerEngine streams deltas, live diff, tokens, and handles ServerRequests without deadlock', async () => {
+  const receivedReplies = [];
+  const engine = new AppServerEngine({
+    resolveBinaryFn: () => ({ path: 'mock-codex' }),
+    spawnFn: () =>
+      createMockAppServerChild((msg, send) => {
+        if (msg.id && !msg.method) {
+          receivedReplies.push(msg);
+          return;
+        }
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'mock/4.0', codexHome: anchor } });
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_1' } } });
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_1' } } });
+          send({ jsonrpc: '2.0', id: 501, method: 'item/commandExecution/requestApproval', params: { threadId: 'thr_1', command: 'echo ok' } });
+          send({ jsonrpc: '2.0', id: 502, method: 'unknown/futureMethod', params: { threadId: 'thr_1' } });
+          send({ jsonrpc: '2.0', method: 'item/started', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'm1', type: 'agentMessage', text: '' } } });
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: 'Hello ' } });
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: 'thr_1', turnId: 'turn_1', itemId: 'm1', delta: '$x^2$' } });
+          send({ jsonrpc: '2.0', method: 'turn/diff/updated', params: { threadId: 'thr_1', turnId: 'turn_1', diff: '+const a = 1;' } });
+          send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId: 'thr_1', turnId: 'turn_1', tokenUsage: { total: { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 120, reasoningOutputTokens: 40, totalTokens: 1120 }, modelContextWindow: 10000 } } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId: 'thr_1', turnId: 'turn_1', item: { id: 'm1', type: 'agentMessage', text: 'Hello $x^2$' } } });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'completed' } } });
+        }
+      }),
+  });
+
+  const deltas = [];
+  let liveDiff = '';
+  let usageSeen = null;
+  let ctxSeen = null;
+  const res = await engine.runJobTurn(
+    { id: 'job_mock', approvalPolicy: 'never', sandbox: 'workspace-write' },
+    { kind: 'exec', spawnCwd: anchor, sandbox: 'workspace-write', approvalPolicy: 'never', prompt: 'hi' },
+    {
+      onDelta: (kind, _id, d) => deltas.push(`${kind}:${d}`),
+      onLiveDiff: (d) => { liveDiff = d; },
+      onTokenUsage: (u, c) => { usageSeen = u; ctxSeen = c; },
+    }
+  );
+
+  assert.equal(res.threadId, 'thr_1');
+  assert.equal(res.lastMessage, 'Hello $x^2$');
+  assert.deepEqual(deltas, ['agent_message:Hello ', 'agent_message:$x^2$']);
+  assert.equal(liveDiff, '+const a = 1;');
+  assert.equal(usageSeen.reasoning_output_tokens, 40);
+  assert.equal(ctxSeen.percent, 11);
+  assert.deepEqual(receivedReplies.find((r) => r.id === 501)?.result, { decision: 'accept' });
+  assert.equal(receivedReplies.find((r) => r.id === 502)?.error?.code, -32601);
+  engine.shutdown();
+});
+
+test('v4 AppServerEngine supports interactive on-request approval resolution', async () => {
+  const receivedReplies = [];
+  let approvalPayload = null;
+  const engine = new AppServerEngine({
+    resolveBinaryFn: () => ({ path: 'mock-codex' }),
+    spawnFn: () =>
+      createMockAppServerChild((msg, send) => {
+        if (msg.id && !msg.method) {
+          receivedReplies.push(msg);
+          if (msg.id === 701) {
+            send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr_ap', turn: { id: 'turn_ap', status: 'completed' } } });
+          }
+          return;
+        }
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'mock/4.0' } });
+        } else if (msg.method === 'thread/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_ap' } } });
+        } else if (msg.method === 'turn/start') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_ap' } } });
+          send({
+            jsonrpc: '2.0',
+            id: 701,
+            method: 'item/commandExecution/requestApproval',
+            params: { threadId: 'thr_ap', command: 'npm publish', reason: 'confirm publish' },
+          });
+        }
+      }),
+  });
+
+  const turnPromise = engine.runJobTurn(
+    { id: 'job_ap', approvalPolicy: 'on-request', sandbox: 'workspace-write', targetCwd: anchor },
+    { kind: 'exec', spawnCwd: anchor, sandbox: 'workspace-write', approvalPolicy: 'on-request', prompt: 'publish' },
+    {
+      onApprovalRequired: (ap) => {
+        approvalPayload = ap;
+        engine.respondToApproval('job_ap', ap.request_id, { decision: 'accept' });
+      },
+    }
+  );
+
+  const res = await turnPromise;
+  assert.equal(res.status, 'completed');
+  assert.equal(approvalPayload.kind, 'command');
+  assert.equal(approvalPayload.command, 'npm publish');
+  assert.deepEqual(receivedReplies.find((r) => r.id === 701)?.result, { decision: 'accept' });
+  engine.shutdown();
+});
+
+test('v4 EngineRouter falls back to exec on probe error, routes worktree to exec, and trips circuit breaker on crashes', async () => {
+  const failAs = new AppServerEngine({
+    resolveBinaryFn: () => ({ path: 'mock-codex' }),
+    spawnFn: () =>
+      createMockAppServerChild((msg, send) => {
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'unsupported old CLI' } });
+        }
+      }),
+  });
+  const router1 = new EngineRouter({ appServerEngine: failAs, modeResolver: () => 'auto' });
+  const sel1 = await router1.selectEngine({ kind: 'exec' });
+  assert.equal(sel1.engine, 'exec');
+  assert.ok(router1.getStatus().fallbackReason);
+  router1.shutdown();
+
+  let activeChild = null;
+  const goodAs = new AppServerEngine({
+    resolveBinaryFn: () => ({ path: 'mock-codex' }),
+    spawnFn: () => {
+      activeChild = createMockAppServerChild((msg, send) => {
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'mock/4.0' } });
+        }
+      });
+      return activeChild;
+    },
+  });
+  const router2 = new EngineRouter({ appServerEngine: goodAs, modeResolver: () => 'auto' });
+  assert.equal((await router2.selectEngine({ kind: 'exec' })).engine, 'app-server');
+  assert.equal((await router2.selectEngine({ kind: 'exec', worktree: true })).engine, 'exec');
+  assert.equal((await router2.selectEngine({ kind: 'exec', profile: 'dev' })).engine, 'exec');
+  assert.equal((await router2.selectEngine({ kind: 'resume', parentSessionId: 'last' })).engine, 'exec');
+
+  activeChild.emit('close', 1, null);
+  await router2.probe({ force: true });
+  activeChild.emit('close', 1, null);
+  assert.equal(goodAs.isCircuitBroken(), true);
+  assert.equal((await router2.selectEngine({ kind: 'exec' })).engine, 'exec');
+  router2.shutdown();
 });

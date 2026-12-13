@@ -139,8 +139,7 @@ async function main() {
     console.log('2. Testing codex_models...');
     const modelsRes = await client.callTool('codex_models', {});
     const slugs = (modelsRes.models || []).map((m) => m.slug);
-    assert.ok(slugs.includes('gpt-6.2-astra'), `missing gpt-6.2-astra in ${slugs}`);
-    assert.ok(slugs.includes('gpt-6.2-sol'), `missing gpt-6.2-sol in ${slugs}`);
+    assert.ok(slugs.includes('gpt-6.3-astra'), `missing gpt-6.3-astra in ${slugs}`);
     console.log('   PASS codex_models:', slugs.join(', '));
 
     console.log('3. Testing codex_dashboard structuredContent...');
@@ -163,7 +162,7 @@ async function main() {
         cwd: TARGET_DIR,
         use_anchor_project: true,
         sandbox: 'read-only',
-        model: 'gpt-6.2-sol',
+        model: 'gpt-6.3-astra',
         reasoning_effort: 'low',
         wait_seconds: 0,
         prompt:
@@ -175,8 +174,8 @@ async function main() {
         cwd: TARGET_DIR,
         use_anchor_project: true,
         sandbox: 'read-only',
-        model: 'gpt-6.2-astra',
-        reasoning_effort: 'low',
+        model: 'gpt-6.3-astra',
+        reasoning_effort: 'medium',
         wait_seconds: 0,
         prompt:
           'Inspect test/unit.test.mjs inside the target workspace (read-only). Summarize the test coverage and edge cases in 3 concise Chinese bullets, stating the exact test count you observed.',
@@ -207,8 +206,8 @@ async function main() {
 
     assert.equal(j1.status, 'completed', `Agent 1 failed: ${JSON.stringify(j1)}`);
     assert.equal(j2.status, 'completed', `Agent 2 failed: ${JSON.stringify(j2)}`);
-    assert.equal(j1.model, 'gpt-6.2-sol');
-    assert.equal(j2.model, 'gpt-6.2-astra');
+    assert.equal(j1.model, 'gpt-6.3-astra');
+    assert.equal(j2.model, 'gpt-6.3-astra');
     assert.ok(j1.last_message && j1.last_message.length > 20, 'Agent 1 output too short');
     assert.ok(j2.last_message && j2.last_message.length > 20, 'Agent 2 output too short');
     console.log(`   PASS Agent 1 (${j1.model}, ${j1.elapsed_sec}s): ${j1.last_message.slice(0, 80).replace(/\s+/g, ' ')}...`);
